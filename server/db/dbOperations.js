@@ -844,13 +844,13 @@ SET
     UNINSTALLATION_DATE = CONVERT(VARCHAR(23), DATEADD(DAY, 30, GETUTCDATE()), 126) + 'Z',
     UNINSTALLATION_USER_AADOBJID = @userObjId
 WHERE
-    USER_OBJ_ID = @userObjId
+    
     AND TEAM_ID = @teamId;
       `;
 
       await pool
         .request()
-        .input("userObjId", userObjId)
+        //.input("userObjId", userObjId)
         .input("teamId", teamId)
         .query(query);
     }
