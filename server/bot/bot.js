@@ -293,9 +293,8 @@ const markFreeAccessConfirmMessageSent = async (action) => {
 
 const processnewUsrSubscriptionType1 = async (context, action, companyData) => {
   try {
-    const userEmail = action?.data?.userEmail;
     const card = CardFactory.adaptiveCard(
-      getAfterUsrSubscribedTypeOneCard(userEmail, companyData),
+      getAfterUsrSubscribedTypeOneCard(companyData),
     );
 
     const message = MessageFactory.attachment(card);

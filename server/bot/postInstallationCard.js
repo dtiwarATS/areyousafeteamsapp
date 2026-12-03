@@ -1,6 +1,7 @@
 const getTestIncPreviewCard = (teamMemberCount, companyData) => {
-  const userEmailId = companyData.userEmailId;
-  const helpActionSet = getHelpActionSet(teamMemberCount, userEmailId);
+  const tenantId =
+    companyData.userTenantId || companyData.user_tenant_id || "";
+  const helpActionSet = getHelpActionSet(teamMemberCount, tenantId);
   const safetyCheckMessageText = `This is a **Test - Safety Check - Test** from <at>${companyData.userName}</at>. Please click any of the buttons below to help them test the bot.`;
   const body = [
     {

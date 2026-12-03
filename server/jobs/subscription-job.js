@@ -87,7 +87,6 @@ const { runGuardedJob } = require("../utils/jobGuard");
                   const {
                     ExpiryDate: expiryDate,
                     team_id: teamId,
-                    email: userEmailId,
                     SubscriptionType: subscriptionType,
                     user_aadobject_id: userAadObjId,
                     user_id: userId,
@@ -117,7 +116,7 @@ const { runGuardedJob } = require("../utils/jobGuard");
                     } else if (subcriptionMessage == "afterSubcriptionEnd") {
                       card = getTypeThreeSubscriptionEndCard(
                         expiryDate,
-                        userEmailId,
+                        job.tenantid,
                       );
                     }
                   }

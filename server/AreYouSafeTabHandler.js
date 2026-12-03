@@ -7701,10 +7701,10 @@ ORDER BY ACL.EventDateTime DESC;
         licensedUsers >= purchasedLicenses &&
         purchasedLicenses > 0;
 
-      const userEmailId = row.UserEmailId || "";
+      const tenantId = row.TenantId || "";
       const buyLicensesUrl = `https://admin.cloud.microsoft/?#/subscriptions`;
-      const manageLicensesUrl = userEmailId
-        ? `https://subscription.safetycheck.in/?isFromSafetyBot=true&emailid=${encodeURIComponent(userEmailId)}`
+      const manageLicensesUrl = tenantId
+        ? `https://subscription.safetycheck.in/?isFromSafetyBot=true&tenantid=${encodeURIComponent(tenantId)}`
         : "https://subscription.safetycheck.in/?isFromSafetyBot=true";
       return {
         showBanner,
@@ -7740,6 +7740,7 @@ ORDER BY ACL.EventDateTime DESC;
           SELECT
     SD.UserLimit,
     SD.UserEmailId,
+    SD.TenantId,
     SD.SubscriptionType,
     U.LICENSED_USERS,
     U.UNLICENSED_COUNT
@@ -7763,6 +7764,7 @@ WHERE ID.TEAM_ID = @teamId
            SELECT DISTINCT
     SD.UserLimit,
     SD.UserEmailId,
+    SD.TenantId,
     SD.SubscriptionType,
     C.LICENSED_USERS,
     C.UNLICENSED_COUNT
@@ -7859,9 +7861,12 @@ WHERE ID.user_obj_id = @userAadObjId;
       const subscriptionType = Number(row.SubscriptionType);
       const daysRemaining = Number(row.DAYS_REMAINING);
       const memberCount = Number(row.MEMBER_COUNT);
-      const userEmailId = row.UserEmailId || "";
+      const tenantId = row.TenantId || "";
       const renewUrl =
         "https://teams.microsoft.com/l/app/884e521a-dadc-41e9-a8af-fcaa907e783e?source=agent-details-page";
+      const subscriptionRenewUrl = tenantId
+        ? `https://subscription.safetycheck.in/?isFromSafetyBot=true&tenantid=${encodeURIComponent(tenantId)}`
+        : "https://subscription.safetycheck.in/?isFromSafetyBot=true";
       const isSubscriptionExpired = isTeamSubscriptionExpired(row);
 
       if (subscriptionType === 2 && !Number.isNaN(daysRemaining)) {
@@ -7906,7 +7911,11 @@ WHERE ID.user_obj_id = @userAadObjId;
         };
       }
 
-      return { ...noBanner, isSubscriptionExpired };
+      return {
+        ...noBanner,
+        renewUrl: subscriptionRenewUrl,
+        isSubscriptionExpired,
+      };
     };
 
     try {
@@ -7926,6 +7935,7 @@ WHERE ID.user_obj_id = @userAadObjId;
             SD.SubscriptionType,
             SD.ExpiryDate,
             SD.UserEmailId,
+            SD.TenantId,
             SD.isAfterExpiryMessageSent,
             DATEDIFF(day, CAST(GETDATE() AS date), CAST(SD.ExpiryDate AS date)) AS DAYS_REMAINING,
             (SELECT COUNT(id) FROM MSTeamsTeamsUsers WHERE team_id = ID.TEAM_ID) AS MEMBER_COUNT
@@ -7941,6 +7951,7 @@ WHERE ID.user_obj_id = @userAadObjId;
             SD.SubscriptionType,
             SD.ExpiryDate,
             SD.UserEmailId,
+            SD.TenantId,
             SD.isAfterExpiryMessageSent,
             DATEDIFF(day, CAST(GETDATE() AS date), CAST(SD.ExpiryDate AS date)) AS DAYS_REMAINING,
             (SELECT COUNT(id) FROM MSTeamsTeamsUsers WHERE team_id = ID.TEAM_ID) AS MEMBER_COUNT
