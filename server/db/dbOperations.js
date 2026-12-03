@@ -422,7 +422,7 @@ const addTeamMember = async (
 
         sqlInserUsers += ` Declare @userLimit${index} int, @licensedUsed${index} int
         select top 1 @userLimit${index} = UserLimit, @licensedUsed${index}= (select count(distinct user_aadobject_id) from MSTeamsTeamsUsers 
-        where tenantid = '${m.tenantId}' and hasLicense = 1 AND team_id = '${teamId}')  from MSTeamsInstallationDetails A
+        where tenantid = '${m.tenantId}' and hasLicense = 1)  from MSTeamsInstallationDetails A
         left join MSTeamsSubscriptionDetails B on A.SubscriptionDetailsId = B.id
         where team_id = '${teamId}'
         
@@ -508,7 +508,7 @@ const updateUserLicenseStatus = async (teamId, tenantId, userObjId) => {
 
       IF EXISTS (SELECT * FROM MSTeamsInstallationDetails WHERE user_obj_id = '${userObjId}' AND team_id = '${teamId}' and SubscriptionDetailsId is null)
       BEGIN
-        update MSTeamsSubscriptionDetails set UserLimit = (UserLimit + 10) where UserLimit is not null AND UserAadObjId = '${userObjId}';
+        update MSTeamsSubscriptionDetails set UserLimit = (UserLimit + 10) where UserLimit is not null AND TenantId = '${tenantId}';
       END      
       `;
     await pool.request().query(sqlUpdateLicenseStatus);
@@ -622,7 +622,7 @@ const addTypeOneSubscriptionDetails = async (
 ) => {
   let sqlSubscriptionDetails = "";
   try {
-    sqlSubscriptionDetails = `If Not Exists (select ID from MSTeamsSubscriptionDetails where UserAadObjId = '${userAadObjId}')
+    sqlSubscriptionDetails = `If Not Exists (select ID from MSTeamsSubscriptionDetails where TenantId = '${tenantId}')
     Begin
       Declare @pkId integer;
 
@@ -631,12 +631,12 @@ const addTypeOneSubscriptionDetails = async (
 
       set @pkId = (SELECT SCOPE_IDENTITY());
 
-      UPDATE MSTeamsInstallationDetails SET SubscriptionDetailsId = @pkId where user_obj_id = '${userAadObjId}' and team_id = '${teamId}';
+      UPDATE MSTeamsInstallationDetails SET SubscriptionDetailsId = @pkId where team_id = '${teamId}';
     END
     ELSE
     BEGIN
-      UPDATE MSTeamsInstallationDetails SET SubscriptionDetailsId = (select top 1 ID from MSTeamsSubscriptionDetails where UserAadObjId = '${userAadObjId}') 
-      where user_obj_id = '${userAadObjId}' and team_id = '${teamId}';
+      UPDATE MSTeamsInstallationDetails SET SubscriptionDetailsId = (select top 1 ID from MSTeamsSubscriptionDetails where TenantId = '${tenantId}' order by ID) 
+      where team_id = '${teamId}';
     END`;
     await pool.request().query(sqlSubscriptionDetails);
   } catch (err) {
@@ -873,21 +873,22 @@ const deleteCompanyData = async (teamId, userObjId) => {
     // let updateQuery = `delete from MSTeamsInstallationDetails where team_id = '${teamId}'`;
     // await pool.request().query(updateQuery);
 
-    let deleteIncQuery = `delete from MSTeamsInstallationDetails where team_id = '${teamId}';
+    let deleteIncQuery = `DECLARE @tenantId NVARCHAR(200) = (SELECT TOP 1 user_tenant_id FROM MSTeamsInstallationDetails WHERE team_id = '${teamId}' AND user_tenant_id IS NOT NULL);
+    delete from MSTeamsInstallationDetails where team_id = '${teamId}';
     delete from MSTeamsTeamsUsers where team_id='${teamId}';
                           delete from MSTeamsIncidents where team_id = '${teamId}'; 
                           delete from MSTeamsNAResponseSelectedTeams where teamId = '${teamId}';
                           delete from [dbo].[SETTINGS] where team_id = '${teamId}';
                           delete from [dbo].[UserActivityLogs] where TeamId = '${teamId}';
                           delete from [dbo].[MSTeamsSOSResponder] where TEAM_ID = '${teamId}';
-                          IF NOT EXISTS (
+                          IF @tenantId IS NOT NULL AND NOT EXISTS (
     SELECT 1
     FROM MSTeamsInstallationDetails
-    WHERE user_obj_id = '${userObjId}'
+    WHERE user_tenant_id = @tenantId
 )
 BEGIN
     DELETE FROM MSTeamsSubscriptionDetails
-    WHERE UserAadObjId = '${userObjId}';
+    WHERE TenantId = @tenantId;
 END
                           `;
     await pool.request().query(deleteIncQuery);
