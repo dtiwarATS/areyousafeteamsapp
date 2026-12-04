@@ -123,17 +123,17 @@ const {
 
               // Connector did not return these users, so they are no longer on the team.
               // Skip when the roster has no usable ids so an empty response cannot wipe the team.
-              if (currentMemberObjectIds.length > 0) {
-                const deleteRemovedMembersQuery = `
-                        DELETE FROM MSTeamsTeamsUsers
-                        WHERE team_id = '${team.team_id.replace(/'/g, "''")}'
-                          AND user_aadobject_id NOT IN ('${currentMemberObjectIds.join("','")}')
-                        `;
-                await db.updateDataIntoDB(deleteRemovedMembersQuery);
-                console.log(
-                  `Removed members no longer on team ${team.team_id}. Kept ${currentMemberObjectIds.length} members from connector.`,
-                );
-              }
+              // if (currentMemberObjectIds.length > 0) {
+              //   const deleteRemovedMembersQuery = `
+              //           DELETE FROM MSTeamsTeamsUsers
+              //           WHERE team_id = '${team.team_id.replace(/'/g, "''")}'
+              //             AND user_aadobject_id NOT IN ('${currentMemberObjectIds.join("','")}')
+              //           `;
+              //   await db.updateDataIntoDB(deleteRemovedMembersQuery);
+              //   console.log(
+              //     `Removed members no longer on team ${team.team_id}. Kept ${currentMemberObjectIds.length} members from connector.`,
+              //   );
+              // }
 
               console.log(
                 `Successfully updated members for team: ${team.team_id}`,
