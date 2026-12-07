@@ -105,17 +105,17 @@ function initJob() {
       //   path: path.join(__dirname, "jobs", "GetAllUser-job.js"),
       //   cron: "*/15 * * * *",
       // },
-      {
-        name: "DeleteTrialTeams-job",
-        path: path.join(__dirname, "jobs", "DeleteTrialTeams-job.js"),
-        cron: "30 3 * * *",
-      },
-      {
-        name: "deleteUninstallData-job",
-        path: path.join(__dirname, "jobs", "deleteUninstallData-job.js"),
-        cron: "0 23 * * 4",
-        timezone: "Asia/Kolkata",
-      },
+      // {
+      //   name: "DeleteTrialTeams-job",
+      //   path: path.join(__dirname, "jobs", "DeleteTrialTeams-job.js"),
+      //   cron: "30 3 * * *",
+      // },
+      // {
+      //   name: "deleteUninstallData-job",
+      //   path: path.join(__dirname, "jobs", "deleteUninstallData-job.js"),
+      //   cron: "0 23 * * 4",
+      //   timezone: "Asia/Kolkata",
+      // },
       {
         name: "consentPhoneEligible-job",
         path: path.join(__dirname, "jobs", "consentPhoneEligible-job.js"),
