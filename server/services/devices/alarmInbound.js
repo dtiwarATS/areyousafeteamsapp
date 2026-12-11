@@ -1,13 +1,14 @@
 /**
- * Inbound alerts from panic buttons, fire alarms and sensors (Alarms & Sensors device groups).
+ * Inbound alerts from panic buttons, fire alarms and sensors (Alarms & Sensors, v4).
  *
- *   POST /v1/alerts/:publicId
- *   Key:  X-API-Key header, or Authorization: Bearer <key>, or ?key=<key>
+ *   POST /v1/alerts/:publicId          (Settings shows this URL; "Regenerate" issues a new one)
+ *   Shared secret (optional): X-API-Key header, or Authorization: Bearer <secret>, or ?key=<secret>.
+ *   Without a shared secret the unguessable URL is the credential.
  *   Body: JSON { title, message, severity?, location?, id?, test? }  or  CAP 1.2 XML
  *
  * Test alert (JSON test:true / CAP <status>Test</status>) → recorded for "Verify", no SOS.
- * Real alert → SOS for the responders of the group's Country/City across all teams of the
- * tenant (same rules as a user SOS), de-duplicated for 2 minutes, max 10 SOS/min per group.
+ * Real alert → SOS for the responders of all teams of the tenant (same rules as a user SOS),
+ * de-duplicated for 2 minutes, max 10 SOS/min.
  */
 const crypto = require("crypto");
 const repo = require("./deviceGroupRepo");
@@ -71,18 +72,15 @@ const keyFrom = (req) => {
   return "";
 };
 
-/** Start an SOS raised by the device group (no requesting person). */
+/** Start an SOS raised by the alarm system (no requesting person). */
 const startSystemSos = async (group, alert) => {
   const incidentService = require("../incidentService");
   const { AreYouSafeTab } = require("../../tab/AreYouSafeTab");
 
-  const country = group.country || "All";
-  const city = group.city || "All";
-  const admins = await incidentService.getSystemSosAdmins(group.tenantId, country, city);
+  const admins = await incidentService.getSystemSosAdmins(group.tenantId, "All", "All");
   if (!admins.length) return { error: "no_responders" };
 
-  const where =
-    alert.location || [city !== "All" ? city : null, country !== "All" ? country : null].filter(Boolean).join(", ") || null;
+  const where = alert.location || null;
   const requester = {
     ...systemRequester(group.publicId, group.name, where),
     ALERT_TEXT: [alert.title, alert.message].filter(Boolean).join(" – ").slice(0, 500) || "Alarm triggered",
@@ -117,15 +115,15 @@ const handleAlert = async (req, res) => {
   let group = null;
   try {
     group = await repo.getGroupByPublicId(req.params.publicId);
-    if (!group || group.type !== "alarms") return res.status(404).json({ error: "Unknown alert address." });
+    if (!group || group.type !== "alarms") return res.status(404).json({ error: "Unknown alert URL." });
     const flags = await repo.getIntegrationFlags(group.tenantId);
     if (!flags.alarms) return res.status(404).json({ error: "Alarms & Sensors is turned off for this organization." });
 
     const raw = typeof req.body === "string" ? req.body : JSON.stringify(req.body || {});
     const key = keyFrom(req);
-    if (!key || !safeEqual(key, group.apiKey)) {
+    if (group.apiKey && (!key || !safeEqual(key, group.apiKey))) {
       await repo.logAlert({ groupId: group.id, isTest: false, format: null, raw: raw.slice(0, 2000), result: "auth_failed" });
-      return res.status(401).json({ error: "Invalid API key." });
+      return res.status(401).json({ error: "Invalid shared secret." });
     }
 
     let alert;
@@ -154,7 +152,7 @@ const handleAlert = async (req, res) => {
     const result = await startSystemSos(group, alert);
     if (result.error) {
       await repo.logAlert({ groupId: group.id, format: alert.format, alertRef: ref, raw, result: "error" });
-      const msg = result.error === "no_responders" ? "No emergency responders are set up for this location." : "Could not start the SOS.";
+      const msg = result.error === "no_responders" ? "No emergency responders are set up." : "Could not start the SOS.";
       return res.status(result.error === "no_responders" ? 422 : 500).json({ error: msg });
     }
     await repo.logAlert({ groupId: group.id, format: alert.format, alertRef: ref, raw, result: "sos_started", sosId: result.sosId });

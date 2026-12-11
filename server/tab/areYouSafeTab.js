@@ -2042,22 +2042,20 @@ WHERE id = ${res[0].id}`;
           incId,
           incObj.tempfileincId,
         );
-        // Devices picked on New Incident ("Device recipients" + "Message for devices").
+        // Device integrations: a Safety Alert stores its speaker + signage targets ("Alert devices"
+        // on New Incident). Desk phones are added at send time from the members of each run.
         if (newInc?.incId) {
           try {
             const deviceRepo = require("../services/devices/deviceGroupRepo");
             const deviceService = require("../services/devices/deviceService");
             await deviceRepo.clearIncidentRecipients(newInc.incId);
-            if (Array.isArray(incObj.deviceRecipients) && incObj.deviceRecipients.length) {
-              const tenantId = await deviceRepo.getTenantIdForTeam(incData.teamId);
-              if (tenantId) {
-                await deviceService.saveIncidentSelection(
-                  tenantId,
-                  newInc.incId,
-                  incObj.deviceRecipients,
-                  String(incObj.deviceMessage || incData.incTitle || "").trim(),
-                );
-              }
+            const tenantId = await deviceRepo.getTenantIdForTeam(incData.teamId);
+            if (tenantId) {
+              await deviceService.saveIncidentDevices(tenantId, newInc.incId, {
+                incTypeId: incData.incTypeId,
+                alertDevices: incObj.alertDevices,
+                message: String(incData.guidance || incData.incTitle || "").trim(),
+              });
             }
           } catch (deviceErr) {
             processSafetyBotError(deviceErr, incData.teamId || "", "", userAadObjId, "error saving incident device recipients");

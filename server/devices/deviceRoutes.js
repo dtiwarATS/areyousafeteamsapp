@@ -1,9 +1,9 @@
 /**
- * Settings › Integrations device endpoints + New Incident device recipients.
+ * Settings › Integrations device endpoints (v4), New Incident device counts, incident delivery.
  * Registered from AreYouSafeTabHandler.handlerForSafetyBotTab.
  *
  * Every request carries userId (AAD object id) and teamId, like the rest of the tab API.
- * Settings endpoints require an admin of that team; the recipients list also allows users
+ * Settings endpoints require an admin of that team; the New Incident preview also allows users
  * who may create incidents.
  */
 const express = require("express");
@@ -66,7 +66,16 @@ const handle = (label, fn) => async (req, res) => {
 
 const admin = guard(false);
 
-router.get(`${BASE}/integrations`, admin, handle("/integrations", (req) => svc.getIntegrations(req.device.tenantId)));
+const creator = guard(true);
+
+/* Settings › Integrations (v4: one configuration per type) */
+router.get(`${BASE}/config`, admin, handle("/config", (req) => svc.getConfigs(req.device.tenantId)));
+
+router.put(
+  `${BASE}/config/:type`,
+  admin,
+  handle("/config/:type", (req) => svc.saveConfig(req.device.tenantId, req.device.userId, req.params.type, req.body || {})),
+);
 
 router.put(
   `${BASE}/integrations/:type`,
@@ -76,27 +85,49 @@ router.put(
   ),
 );
 
-router.post(`${BASE}/groups/verify`, admin, handle("/groups/verify", (req) => svc.verify(req.device.tenantId, req.body || {})));
-
-router.post(`${BASE}/groups`, admin, handle("/groups", (req) => svc.save(req.device.tenantId, req.device.userId, req.body || {})));
-
-router.delete(`${BASE}/groups/:id`, admin, handle("/groups/:id", (req) => svc.remove(req.device.tenantId, req.device.userId, req.params.id)));
-
-router.get(`${BASE}/groups/:id/alarm-key`, admin, handle("/alarm-key", (req) => svc.getAlarmKey(req.device.tenantId, req.params.id)));
-
 router.post(
-  `${BASE}/groups/:id/alarm-key/regenerate`,
+  `${BASE}/config/:type/verify`,
   admin,
-  handle("/alarm-key/regenerate", (req) => svc.regenerateAlarmKey(req.device.tenantId, req.device.userId, req.params.id)),
+  handle("/config/:type/verify", (req) => svc.verify(req.device.tenantId, req.params.type, req.body || {})),
 );
 
 router.get(
-  `${BASE}/groups/:id/alarm-test`,
+  `${BASE}/config/:type/verify-status`,
   admin,
-  handle("/alarm-test", (req) => svc.alarmTestStatus(req.device.tenantId, req.params.id, param(req, "since"))),
+  handle("/verify-status", (req) => svc.verifyStatus(req.device.tenantId, req.params.type, param(req, "callSid"))),
 );
 
-router.get(`${BASE}/recipients`, guard(true), handle("/recipients", (req) => svc.getRecipients(req.device.tenantId)));
+router.get(`${BASE}/alarm-test`, admin, handle("/alarm-test", (req) => svc.alarmTestStatus(req.device.tenantId, param(req, "since"))));
+
+router.post(`${BASE}/alarms/regenerate`, admin, handle("/alarms/regenerate", (req) => svc.regenerateAlarmUrl(req.device.tenantId, req.device.userId)));
+
+router.get(`${BASE}/desk-phones`, admin, handle("/desk-phones", (req) => svc.listDeskPhones(req.device.tenantId)));
+
+router.post(
+  `${BASE}/desk-phones/import`,
+  admin,
+  handle("/desk-phones/import", (req) => svc.importDeskPhones(req.device.tenantId, req.device.userId, req.body?.rows)),
+);
+
+router.get(`${BASE}/speakers`, admin, handle("/speakers", (req) => svc.listSpeakers(req.device.tenantId)));
+
+router.post(
+  `${BASE}/speakers/import`,
+  admin,
+  handle("/speakers/import", (req) => svc.importSpeakers(req.device.tenantId, req.device.userId, req.body?.rows)),
+);
+
+/* New Incident: how many devices will be alerted */
+router.post(
+  `${BASE}/incident-preview`,
+  creator,
+  handle("/incident-preview", (req) =>
+    svc.incidentPreview(req.device.tenantId, {
+      incTypeId: req.body?.incTypeId,
+      userIds: Array.isArray(req.body?.userIds) ? req.body.userIds : [],
+    }),
+  ),
+);
 
 /* Incident list › device delivery. Any member of the incident's team (checked in the query),
    so no admin guard; only a userId is needed. */

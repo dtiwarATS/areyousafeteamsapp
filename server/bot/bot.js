@@ -5418,9 +5418,21 @@ const NewsendSafetyCheckMessageAsync = async (
         incData,
       );
     }
-    // Devices the sender picked on New Incident (fire-and-forget, like the other channels).
-    deviceDispatcher
-      .sendForIncident({ incId, kind: "incident", messageType: "onetime", fallbackText: incTitle })
+    // Device integrations: desk phones of this batch (Safety Check) / speakers + signage once
+    // (Safety Alert). Not on "Resend" (that re-sends undelivered Teams messages). Fire-and-forget.
+    if (!isResend) deviceDispatcher
+      .sendForIncident({
+        incId,
+        firstBatch: isFirst,
+        tenantId: companyData.userTenantId,
+        incTypeId: incData.incTypeId,
+        memberAadIds: userAadObjIds,
+        messageType: "onetime",
+        title: incTitle,
+        text: incGuidance || incData?.incGuidance || "",
+        runAt: incObj?.runAt,
+        createdByName: createdByUserInfo?.user_name || createdByUserInfo?.CREATED_BY_NAME || createdByUserInfo?.name || "",
+      })
       .catch((err) => processSafetyBotError(err, teamId, "", "", "error sending incident to devices"));
     fcmService
       .sendSafetyCheckPushToMembers(allMembersArr, {
@@ -6749,12 +6761,17 @@ const sendRecurrEventMsgAsync = async (
         "recurringIncident",
       );
     }
-    // Devices the sender picked on New Incident (stored per incident, reused on every run).
+    // Device integrations: desk phones of this run's members / speakers + signage (Safety Alert).
     await deviceDispatcher.sendForIncident({
       incId,
-      kind: "incident",
+      tenantId: companyData.userTenantId,
+      incTypeId: subEventObj.incTypeId,
+      memberAadIds: extractUserAadObjIds(subEventObj.eventMembers),
       messageType: "recurringIncident",
-      fallbackText: incTitle,
+      title: incTitle,
+      text: subEventObj.incGuidance || "",
+      runAt: incObj?.runAt,
+      createdByName: incCreatedByUserObj?.name || incCreatedByUserObj?.user_name || "",
     });
     sendSafetyCheckMsgViaDesktop(
       companyData,

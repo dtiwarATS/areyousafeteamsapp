@@ -177,7 +177,7 @@ app.use(express.json({ limit: "50mb" }));
 app.use("/api", require("./api"));
 areYouSafeTabHandler.handlerForSafetyBotTab(app);
 
-// Device integrations: public assets (alert tone for Audio Broadcast calls)
+// Device integrations: alert tone for IP Speaker calls + Twilio SIP probe callback
 app.use(require("./devices/publicRoutes"));
 // Alarms & Sensors: inbound alerts from panic buttons / fire panels / sensors (JSON or CAP 1.2 XML)
 app.post(

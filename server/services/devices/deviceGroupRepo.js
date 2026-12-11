@@ -1,7 +1,8 @@
 /**
  * Data access for device integrations. All queries are parameterised.
- * Tables: DEVICE_INTEGRATION, DEVICE_GROUP, INCIDENT_DEVICE_RECIPIENT, DEVICE_ALERT_LOG
- * (server/migrations/device-integrations.sql).
+ * Tables: DEVICE_INTEGRATION, DEVICE_GROUP (one row per tenant + type = the configuration),
+ * INCIDENT_DEVICE_RECIPIENT, DEVICE_ALERT_LOG, DEVICE_DESK_PHONE
+ * (server/migrations/device-integrations*.sql).
  */
 const sql = require("mssql");
 const { executeWithRetry } = require("../../db");
@@ -22,32 +23,28 @@ const parseJson = (s, fallback) => {
 /** DB row -> group object (secrets decrypted only when asked). */
 const toGroup = (row, { withSecrets = false } = {}) => {
   if (!row) return null;
+  const config = parseJson(row.config_json, {});
+  const notify = defs.pickNotify(row.type, config.notify);
+  delete config.notify;
   const g = {
     id: row.id,
     publicId: row.public_id,
     tenantId: row.tenant_id,
     type: row.type,
     name: row.name,
-    vendor: row.vendor,
-    values: parseJson(row.config_json, {}),
-    notify: { incident: !!row.notify_incident, followup: !!row.notify_followup },
+    values: config,
+    notify,
     devices: parseJson(row.devices_json, []),
     verifiedAt: row.verified_at,
     lastVerifyResult: row.last_verify_result,
-    country: row.country,
-    city: row.city,
     lastTestAlertAt: row.last_test_alert_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     updatedBy: row.updated_by,
   };
-  g.values.name = row.name;
-  if (row.type === "alarms") {
-    g.values.country = row.country || "All";
-    g.values.city = row.city || "All";
-  }
   const sec = row.secrets_enc ? secrets.decryptJson(row.secrets_enc) : {};
-  g.hasSecret = defs.secretFlags(row.type, sec);
+  g.hasPassword = !!sec.password;
+  g.hasSharedSecret = !!row.api_key_enc;
   if (withSecrets) {
     g.secrets = sec;
     g.apiKey = row.api_key_enc ? secrets.decrypt(row.api_key_enc) : null;
@@ -125,21 +122,34 @@ const setIntegrationEnabled = async (tenantId, type, enabled, updatedBy) => {
 };
 
 /* ------------------------------------------------------------------ */
-/* Groups                                                              */
+/* Configuration: one DEVICE_GROUP row per tenant + type (v4)          */
 /* ------------------------------------------------------------------ */
 
-const listGroups = async (tenantId, { type, withSecrets = false } = {}) => {
+const getConfigRow = async (tenantId, type, { withSecrets = false } = {}) => {
   const r = await q(
-    `SELECT * FROM DEVICE_GROUP
-     WHERE tenant_id = @tenantId AND is_deleted = 0 ${type ? "AND type = @type" : ""}
-     ORDER BY type, created_at`,
+    `SELECT TOP 1 * FROM DEVICE_GROUP
+     WHERE tenant_id = @tenantId AND type = @type AND is_deleted = 0
+     ORDER BY created_at`,
     {
       tenantId: { type: sql.VarChar(255), value: tenantId },
-      ...(type ? { type: { type: sql.VarChar(20), value: type } } : {}),
+      type: { type: sql.VarChar(20), value: type },
     },
-    "listGroups",
+    "getConfigRow",
   );
-  return r.recordset.map((row) => toGroup(row, { withSecrets }));
+  return toGroup(r.recordset[0], { withSecrets });
+};
+
+/** The configuration row of every type the tenant has saved. */
+const listConfigs = async (tenantId) => {
+  const r = await q(
+    `SELECT * FROM (
+       SELECT *, ROW_NUMBER() OVER (PARTITION BY type ORDER BY created_at) AS rn
+       FROM DEVICE_GROUP WHERE tenant_id = @tenantId AND is_deleted = 0
+     ) x WHERE rn = 1`,
+    { tenantId: { type: sql.VarChar(255), value: tenantId } },
+    "listConfigs",
+  );
+  return r.recordset.map((row) => toGroup(row));
 };
 
 const getGroup = async (id, { tenantId, withSecrets = false } = {}) => {
@@ -163,129 +173,169 @@ const getGroupByPublicId = async (publicId) => {
   return toGroup(r.recordset[0], { withSecrets: true });
 };
 
-const isNameTaken = async (tenantId, type, name, exceptId) => {
-  const r = await q(
-    `SELECT TOP 1 id FROM DEVICE_GROUP
-     WHERE tenant_id = @tenantId AND type = @type AND is_deleted = 0
-       AND LOWER(LTRIM(RTRIM(name))) = LOWER(LTRIM(RTRIM(@name)))
-       ${exceptId ? "AND id <> @exceptId" : ""}`,
-    {
-      tenantId: { type: sql.VarChar(255), value: tenantId },
-      type: { type: sql.VarChar(20), value: type },
-      name: { type: sql.NVarChar(100), value: name },
-      ...(exceptId ? { exceptId: { type: sql.UniqueIdentifier, value: exceptId } } : {}),
-    },
-    "isNameTaken",
-  );
-  return r.recordset.length > 0;
-};
-
 /**
- * Insert or update a group.
- * `values` = non-secret values (incl. name, and for alarms country/city)
- * `secretsObj` = full secrets to store (already merged with stored ones)
+ * Create or update the tenant's configuration for a type.
+ *   password      undefined = keep, "" = remove, otherwise the new value
+ *   devices       undefined = keep, otherwise the new list (speakers)
+ *   sharedSecret  (alarms) undefined = keep, "" = remove
  */
-const saveGroup = async ({ id, tenantId, type, values, secretsObj, notify, devices, verifyText, verified, user }) => {
-  const config = { ...values };
+const saveConfig = async ({ tenantId, type, values, notify, password, devices, sharedSecret, user }) => {
+  const existing = await getConfigRow(tenantId, type, { withSecrets: true });
+  const config = { ...(existing ? existing.values : {}), ...(values || {}), v: 4 };
+  if (notify) config.notify = notify;
   delete config.name;
   delete config.country;
   delete config.city;
-  const common = {
+  const sec = { ...(existing?.secrets || {}) };
+  if (password !== undefined) {
+    if (password) sec.password = password;
+    else delete sec.password;
+  }
+  const inputs = {
     tenantId: { type: sql.VarChar(255), value: tenantId },
     type: { type: sql.VarChar(20), value: type },
-    name: { type: sql.NVarChar(100), value: values.name },
-    vendor: { type: sql.VarChar(20), value: defs.vendorOf(type, values) },
+    name: { type: sql.NVarChar(100), value: defs.TYPE_LABELS[type] },
     config: { type: sql.NVarChar(sql.MAX), value: JSON.stringify(config) },
-    secretsEnc: { type: sql.NVarChar(sql.MAX), value: secrets.encryptJson(secretsObj) },
-    nInc: { type: sql.Bit, value: notify?.incident === false ? 0 : 1 },
-    nFol: { type: sql.Bit, value: notify?.followup === false ? 0 : 1 },
-    devices: { type: sql.NVarChar(sql.MAX), value: devices ? JSON.stringify(devices) : null },
-    verifyText: { type: sql.NVarChar(500), value: verifyText ? String(verifyText).slice(0, 500) : null },
-    verified: { type: sql.Bit, value: verified ? 1 : 0 },
-    country: { type: sql.NVarChar(255), value: type === "alarms" ? values.country || "All" : null },
-    city: { type: sql.NVarChar(255), value: type === "alarms" ? values.city || "All" : null },
+    secretsEnc: { type: sql.NVarChar(sql.MAX), value: secrets.encryptJson(sec) },
+    devices: { type: sql.NVarChar(sql.MAX), value: devices !== undefined ? JSON.stringify(devices || []) : null },
+    setDevices: { type: sql.Bit, value: devices !== undefined ? 1 : 0 },
+    apiKeyEnc: { type: sql.NVarChar(500), value: sharedSecret ? secrets.encrypt(sharedSecret) : null },
+    setKey: { type: sql.Bit, value: sharedSecret !== undefined ? 1 : 0 },
     user: { type: sql.NVarChar(255), value: user || null },
   };
-
-  if (id) {
+  if (existing) {
     await q(
       `UPDATE DEVICE_GROUP SET
-         name = @name, vendor = @vendor, config_json = @config, secrets_enc = @secretsEnc,
-         notify_incident = @nInc, notify_followup = @nFol,
-         devices_json = COALESCE(@devices, devices_json),
-         verified_at = CASE WHEN @verified = 1 THEN SYSUTCDATETIME() ELSE verified_at END,
-         last_verify_result = COALESCE(@verifyText, last_verify_result),
-         country = @country, city = @city,
+         config_json = @config, secrets_enc = @secretsEnc,
+         devices_json = CASE WHEN @setDevices = 1 THEN @devices ELSE devices_json END,
+         api_key_enc = CASE WHEN @setKey = 1 THEN @apiKeyEnc ELSE api_key_enc END,
          updated_at = SYSUTCDATETIME(), updated_by = @user
-       WHERE id = @id AND tenant_id = @tenantId AND type = @type AND is_deleted = 0`,
-      { ...common, id: { type: sql.UniqueIdentifier, value: id } },
-      "updateGroup",
+       WHERE id = @id`,
+      { ...inputs, id: { type: sql.UniqueIdentifier, value: existing.id } },
+      "updateConfig",
     );
-    return getGroup(id, { tenantId });
+  } else {
+    await q(
+      `INSERT INTO DEVICE_GROUP
+         (public_id, tenant_id, type, name, config_json, secrets_enc, devices_json, api_key_enc,
+          country, city, created_by, updated_by)
+       VALUES (@publicId, @tenantId, @type, @name, @config, @secretsEnc, @devices, @apiKeyEnc,
+          CASE WHEN @type = 'alarms' THEN 'All' END, CASE WHEN @type = 'alarms' THEN 'All' END, @user, @user)`,
+      { ...inputs, publicId: { type: sql.VarChar(40), value: secrets.newPublicId() } },
+      "insertConfig",
+    );
   }
+  return getConfigRow(tenantId, type);
+};
 
-  const isAlarm = type === "alarms";
+/** Record the latest Verify result without touching the settings. */
+const setVerifyResult = async (tenantId, type, text) => {
+  await q(
+    `UPDATE DEVICE_GROUP SET verified_at = SYSUTCDATETIME(), last_verify_result = @text
+     WHERE tenant_id = @tenantId AND type = @type AND is_deleted = 0`,
+    {
+      tenantId: { type: sql.VarChar(255), value: tenantId },
+      type: { type: sql.VarChar(20), value: type },
+      text: { type: sql.NVarChar(500), value: String(text || "").slice(0, 500) },
+    },
+    "setVerifyResult",
+  );
+};
+
+/** Alarms "Regenerate": new public id, so the old URL stops working. */
+const regeneratePublicId = async (tenantId, type, user) => {
+  const publicId = secrets.newPublicId();
+  await q(
+    `UPDATE DEVICE_GROUP SET public_id = @p, updated_at = SYSUTCDATETIME(), updated_by = @user
+     WHERE tenant_id = @tenantId AND type = @type AND is_deleted = 0`,
+    {
+      p: { type: sql.VarChar(40), value: publicId },
+      tenantId: { type: sql.VarChar(255), value: tenantId },
+      type: { type: sql.VarChar(20), value: type },
+      user: { type: sql.NVarChar(255), value: user || null },
+    },
+    "regeneratePublicId",
+  );
+  return publicId;
+};
+
+/* ------------------------------------------------------------------ */
+/* Desk phone numbers (Cisco IP Phones)                                */
+/* ------------------------------------------------------------------ */
+
+/** Licensed users of the tenant with their desk phone (one row per user). */
+const listTenantUsersWithDeskPhone = async (tenantId) => {
   const r = await q(
-    `INSERT INTO DEVICE_GROUP
-       (public_id, tenant_id, type, name, vendor, config_json, secrets_enc, notify_incident, notify_followup,
-        devices_json, verified_at, last_verify_result, api_key_enc, country, city, created_by, updated_by)
-     OUTPUT INSERTED.id
-     VALUES (@publicId, @tenantId, @type, @name, @vendor, @config, @secretsEnc, @nInc, @nFol,
-        @devices, CASE WHEN @verified = 1 THEN SYSUTCDATETIME() ELSE NULL END, @verifyText, @apiKeyEnc,
-        @country, @city, @user, @user)`,
-    {
-      ...common,
-      publicId: { type: sql.VarChar(40), value: secrets.newPublicId() },
-      apiKeyEnc: { type: sql.NVarChar(500), value: isAlarm ? secrets.encrypt(secrets.newAlarmApiKey()) : null },
-    },
-    "insertGroup",
+    `SELECT u.user_aadobject_id AS aadId, MAX(u.user_name) AS name, MAX(u.email) AS email, MAX(p.phone) AS phone
+     FROM MSTeamsTeamsUsers u
+     LEFT JOIN DEVICE_DESK_PHONE p ON p.tenant_id = @tenantId AND p.user_aadobject_id = u.user_aadobject_id
+     WHERE u.tenantid = @tenantId AND u.hasLicense = 1 AND u.user_aadobject_id IS NOT NULL
+     GROUP BY u.user_aadobject_id
+     ORDER BY MAX(u.user_name)`,
+    { tenantId: { type: sql.VarChar(255), value: tenantId } },
+    "listTenantUsersWithDeskPhone",
   );
-  return getGroup(r.recordset[0].id, { tenantId });
+  return r.recordset;
 };
 
-/** Refresh a group's device snapshot after a successful re-verify (settings unchanged). */
-const updateSnapshot = async (tenantId, id, devices, verifyText) => {
-  await q(
-    `UPDATE DEVICE_GROUP
-     SET devices_json = @devices, verified_at = SYSUTCDATETIME(), last_verify_result = @text
-     WHERE id = @id AND tenant_id = @tenantId AND is_deleted = 0`,
-    {
-      devices: { type: sql.NVarChar(sql.MAX), value: JSON.stringify(devices) },
-      text: { type: sql.NVarChar(500), value: verifyText ? String(verifyText).slice(0, 500) : null },
-      id: { type: sql.UniqueIdentifier, value: id },
-      tenantId: { type: sql.VarChar(255), value: tenantId },
-    },
-    "updateSnapshot",
+const deskPhoneStats = async (tenantId) => {
+  const r = await q(
+    `SELECT COUNT(*) AS total, SUM(CASE WHEN p.phone IS NOT NULL THEN 1 ELSE 0 END) AS withPhone
+     FROM (SELECT DISTINCT user_aadobject_id FROM MSTeamsTeamsUsers
+           WHERE tenantid = @tenantId AND hasLicense = 1 AND user_aadobject_id IS NOT NULL) u
+     LEFT JOIN DEVICE_DESK_PHONE p ON p.tenant_id = @tenantId AND p.user_aadobject_id = u.user_aadobject_id`,
+    { tenantId: { type: sql.VarChar(255), value: tenantId } },
+    "deskPhoneStats",
   );
+  const row = r.recordset[0] || {};
+  return { total: row.total || 0, withPhone: row.withPhone || 0 };
 };
 
-const softDeleteGroup = async (tenantId, id, user) => {
-  await q(
-    `UPDATE DEVICE_GROUP SET is_deleted = 1, updated_at = SYSUTCDATETIME(), updated_by = @user
-     WHERE id = @id AND tenant_id = @tenantId`,
-    {
-      id: { type: sql.UniqueIdentifier, value: id },
-      tenantId: { type: sql.VarChar(255), value: tenantId },
-      user: { type: sql.NVarChar(255), value: user || null },
-    },
-    "softDeleteGroup",
-  );
+/** Upsert numbers ([{aadId, phone}]) and remove the users in `clearIds`. */
+const saveDeskPhones = async (tenantId, sets, clearIds, user) => {
+  const tenant = { type: sql.VarChar(255), value: tenantId };
+  if (sets.length) {
+    await q(
+      `MERGE DEVICE_DESK_PHONE AS t
+       USING (SELECT j.a, j.p FROM OPENJSON(@rows) WITH (a VARCHAR(100) '$.a', p NVARCHAR(50) '$.p') j) AS s
+         ON t.tenant_id = @tenantId AND t.user_aadobject_id = s.a
+       WHEN MATCHED THEN UPDATE SET phone = s.p, updated_at = SYSUTCDATETIME(), updated_by = @user
+       WHEN NOT MATCHED THEN INSERT (tenant_id, user_aadobject_id, phone, updated_by) VALUES (@tenantId, s.a, s.p, @user);`,
+      {
+        tenantId: tenant,
+        rows: { type: sql.NVarChar(sql.MAX), value: JSON.stringify(sets.map((x) => ({ a: x.aadId, p: x.phone }))) },
+        user: { type: sql.NVarChar(255), value: user || null },
+      },
+      "saveDeskPhones",
+    );
+  }
+  if (clearIds.length) {
+    await q(
+      `DELETE FROM DEVICE_DESK_PHONE
+       WHERE tenant_id = @tenantId AND user_aadobject_id IN (SELECT value FROM OPENJSON(@ids))`,
+      { tenantId: tenant, ids: { type: sql.NVarChar(sql.MAX), value: JSON.stringify(clearIds) } },
+      "clearDeskPhones",
+    );
+  }
 };
 
-const regenerateAlarmKey = async (tenantId, id, user) => {
-  const key = secrets.newAlarmApiKey();
-  await q(
-    `UPDATE DEVICE_GROUP SET api_key_enc = @k, updated_at = SYSUTCDATETIME(), updated_by = @user
-     WHERE id = @id AND tenant_id = @tenantId AND type = 'alarms' AND is_deleted = 0`,
+/** Desk phones of the given users: [{aadId, name, phone}] (users without a number are left out). */
+const getDeskPhonesForUsers = async (tenantId, aadIds) => {
+  const ids = [...new Set((aadIds || []).map((x) => String(x || "").trim()).filter(Boolean))];
+  if (!ids.length) return [];
+  const r = await q(
+    `SELECT p.user_aadobject_id AS aadId, p.phone,
+       (SELECT TOP 1 u.user_name FROM MSTeamsTeamsUsers u
+        WHERE u.tenantid = @tenantId AND u.user_aadobject_id = p.user_aadobject_id) AS name
+     FROM DEVICE_DESK_PHONE p
+     WHERE p.tenant_id = @tenantId AND p.user_aadobject_id IN (SELECT value FROM OPENJSON(@ids))`,
     {
-      k: { type: sql.NVarChar(500), value: secrets.encrypt(key) },
-      id: { type: sql.UniqueIdentifier, value: id },
       tenantId: { type: sql.VarChar(255), value: tenantId },
-      user: { type: sql.NVarChar(255), value: user || null },
+      ids: { type: sql.NVarChar(sql.MAX), value: JSON.stringify(ids) },
     },
-    "regenerateAlarmKey",
+    "getDeskPhonesForUsers",
   );
-  return key;
+  return r.recordset;
 };
 
 /* ------------------------------------------------------------------ */
@@ -444,12 +494,13 @@ const getDeliverySummaries = async (userId, incIds) => {
 const getDeliveryDetails = async (userId, incId) => {
   const r = await q(
     `SELECT d.group_id, d.device_ref, d.device_label, ${STATUS_SQL} AS st, d.send_error, d.sent_at,
-       g.type, g.name AS group_name, g.devices_json,
+       g.type, g.name AS group_name, g.devices_json, p.phone AS desk_phone,
        CASE WHEN EXISTS (SELECT 1 FROM MSTeamsTeamsUsers u WHERE u.team_id = i.team_id AND u.user_aadobject_id = @u)
             THEN 1 ELSE 0 END AS allowed
      FROM INCIDENT_DEVICE_RECIPIENT d
      JOIN MSTeamsIncidents i ON i.id = d.incident_id
      LEFT JOIN DEVICE_GROUP g ON g.id = d.group_id
+     LEFT JOIN DEVICE_DESK_PHONE p ON p.tenant_id = g.tenant_id AND d.device_ref = 'user:' + p.user_aadobject_id
      WHERE d.incident_id = @inc`,
     {
       inc: { type: sql.Int, value: Number(incId) },
@@ -461,23 +512,33 @@ const getDeliveryDetails = async (userId, incId) => {
   return r.recordset;
 };
 
-const clearIncidentRecipients = async (incidentId) => {
-  await q(`DELETE FROM INCIDENT_DEVICE_RECIPIENT WHERE incident_id = @inc`, {
-    inc: { type: sql.Int, value: Number(incidentId) },
-  });
+/** Remove an incident's targets (all, or only those of one configuration). */
+const clearIncidentRecipients = async (incidentId, groupId) => {
+  await q(
+    `DELETE FROM INCIDENT_DEVICE_RECIPIENT WHERE incident_id = @inc ${groupId ? "AND group_id = @g" : ""}`,
+    {
+      inc: { type: sql.Int, value: Number(incidentId) },
+      ...(groupId ? { g: { type: sql.UniqueIdentifier, value: String(groupId) } } : {}),
+    },
+    "clearIncidentRecipients",
+  );
 };
 
-const getIncidentRecipients = async (incidentId) => {
+/** Recipient rows of an incident; `ref` limits it to one target (e.g. "user:<aadId>"). */
+const getIncidentRecipients = async (incidentId, ref) => {
   const r = await q(
     `SELECT group_id, device_ref, device_label, device_message
-     FROM INCIDENT_DEVICE_RECIPIENT WHERE incident_id = @inc`,
-    { inc: { type: sql.Int, value: Number(incidentId) } },
+     FROM INCIDENT_DEVICE_RECIPIENT WHERE incident_id = @inc ${ref ? "AND device_ref = @ref" : ""}`,
+    {
+      inc: { type: sql.Int, value: Number(incidentId) },
+      ...(ref ? { ref: { type: sql.NVarChar(500), value: String(ref) } } : {}),
+    },
     "getIncidentRecipients",
   );
   return r.recordset;
 };
 
-/** Audio Broadcast calls are billed by Twilio: count them like Voice calls. */
+/** Desk phone / speaker SIP calls are billed by Twilio: count them like Voice calls. */
 const incrementVoiceCallCount = async (tenantId) => {
   if (!tenantId) return;
   await q(
@@ -495,14 +556,17 @@ module.exports = {
   getTenantIdForTeam,
   getIntegrationFlags,
   setIntegrationEnabled,
-  listGroups,
+  getConfigRow,
+  listConfigs,
   getGroup,
   getGroupByPublicId,
-  isNameTaken,
-  saveGroup,
-  updateSnapshot,
-  softDeleteGroup,
-  regenerateAlarmKey,
+  saveConfig,
+  setVerifyResult,
+  regeneratePublicId,
+  listTenantUsersWithDeskPhone,
+  deskPhoneStats,
+  saveDeskPhones,
+  getDeskPhonesForUsers,
   logAlert,
   isDuplicateAlert,
   countRecentSosAlerts,

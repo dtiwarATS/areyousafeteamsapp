@@ -1,23 +1,27 @@
-/** IP Speakers adapter (Algo / Axis). */
-const algo = require("./algo");
-const axis = require("./axis");
-const { verifyAddresses, sendAddresses } = require("./multiAddress");
+/**
+ * IP Speakers (v4): one Twilio SIP call per speaker extension (set to auto-answer) through the SBC.
+ * Plays the alert tone, then reads "<title>. <message>" twice.
+ *
+ * targets: [{ ref: "spk:<extension>", dial }]
+ */
+const sip = require("./sipCall");
+const { mapLimit } = require("./http");
 
-const metaOf = (v) => (v.vendor === "algo" ? "Algo speaker" : "Axis speaker");
+const CONCURRENCY = 5;
 
-const verify = ({ values: v, secrets: s }) =>
-  verifyAddresses({
-    addresses: v.urls,
-    noun: "speaker",
-    vendor: v.vendor,
-    meta: metaOf(v),
-    check: (addr) => (v.vendor === "algo" ? algo.about(addr, s.apipass, v.auth) : axis.listClips(addr, v.user, s.pass)),
+const verify = async (cfg) => ({ callSid: await sip.probe(cfg) });
+
+const send = async (cfg, targets, { title, text }) => {
+  const spoken = [title, text && text !== title ? text : ""].filter(Boolean).join(". ").slice(0, 1000);
+  const twiml = sip.announcementTwiml(spoken, 2);
+  return mapLimit(targets, CONCURRENCY, async (t) => {
+    try {
+      const call = await sip.place(cfg, t.dial, { twiml });
+      return { ref: t.ref, ok: true, status: "SENT_TO_TWILIO", providerId: call.sid };
+    } catch (err) {
+      return { ref: t.ref, ok: false, error: err.message || String(err) };
+    }
   });
+};
 
-/** Speakers play a stored tone / clip; the message text is not spoken. */
-const send = ({ values: v, secrets: s }, refs) =>
-  sendAddresses(refs, (addr) =>
-    v.vendor === "algo" ? algo.playTone(addr, s.apipass, v.auth, v.tone) : axis.playClip(addr, v.user, s.pass, v.clip),
-  );
-
-module.exports = { verify, send, metaOf };
+module.exports = { verify, send };

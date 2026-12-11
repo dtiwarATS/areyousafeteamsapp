@@ -273,15 +273,15 @@ const { runGuardedJob } = require("../utils/jobGuard");
                       "Follow-up",
                     );
                   }
-                  // Devices picked for this incident: once per incident per run (this loop is per member).
-                  const deviceKey = `dev:${inc_id}`;
-                  if (!broadcastFollowUpSent.has(deviceKey)) {
-                    broadcastFollowUpSent.add(deviceKey);
-                    await deviceDispatcher.sendForIncident({
+                  // Cisco IP Phones "Safety Check follow-ups": call this member's desk phone again.
+                  if (inc_type_id == 1) {
+                    await deviceDispatcher.sendFollowUpToUser({
                       incId: inc_id,
-                      kind: "followup",
-                      messageType: "Follow-up",
-                      fallbackText: inc_name,
+                      tenantId: companyData.userTenantId,
+                      aadId: member.user_aadobj_id,
+                      title: inc_name,
+                      runAt: incObj?.runAt,
+                      createdByName: CREATED_BY_NAME,
                     });
                   }
                   await bot.sendSafetyCheckMsgViaDesktop(
