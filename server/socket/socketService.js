@@ -930,7 +930,7 @@ async function emitSosContactsUpdatedForTeam(teamId, reason = "tab_update") {
     const db = require("../db");
     const safeTeamId = String(teamId).replace(/'/g, "''");
     const rows = await db.getDataFromDB(
-      `select distinct user_aadobject_id from MSTeamsTeamsUsers where team_id = '${safeTeamId}'`,
+      `select distinct user_aadobject_id from dbo.vw_LegacyTeamsUser where team_id = '${safeTeamId}'`,
     );
     const ids = (rows || [])
       .map((row) =>

@@ -14,6 +14,7 @@ const { sendProactiveMessaageToUser } = require("../api/apiMethods");
 const path = require("path");
 const ENV_FILE = path.join(__dirname, "../.env");
 const db = require("../db");
+const { incidentRepo, sosRepo } = require("../db/repos");
 const dashboard = require("../models/dashboard");
 const bot = require("../bot/bot");
 const {
@@ -487,7 +488,7 @@ class AreYouSafeTab {
     const useAadObjId = await incidentService.getenablecheck(teamId);
   };
 
-  getTeamMembers = async (teamId, userAadObjId) => {
+  getTeamMembers = async (teamId, userAadObjId, tenantScope = false) => {
     let teamsMembers = null;
     try {
       let teamsMembersWithsSuperUserFlag = null;
@@ -548,6 +549,7 @@ class AreYouSafeTab {
           userAadObjId,
           superUsersLeftJoinQuery,
           CreateIncidentUsersLeftJoinQuery,
+          tenantScope,
         );
       } else if (teamId == null || teamId == "null") {
         var memberqery = `SELECT 
@@ -564,7 +566,7 @@ class AreYouSafeTab {
         WHEN tu.user_aadobject_id = '${userAadObjId}'
              AND EXISTS (
                  SELECT 1
-                 FROM MSTeamsInstallationDetails mid
+                 FROM dbo.vw_LegacyInstallation mid
                  WHERE mid.WHO_CAN_CREATE_INCIDENT IS NOT NULL
                    AND mid.WHO_CAN_CREATE_INCIDENT <> ''
                    AND mid.WHO_CAN_CREATE_INCIDENT LIKE '%${userAadObjId}%'
@@ -572,10 +574,10 @@ class AreYouSafeTab {
         THEN CAST(1 AS BIT)
         ELSE CAST(0 AS BIT)
     END AS iscreateIncidentUser
-FROM MSTeamsTeamsUsers tu
+FROM dbo.vw_LegacyTeamsUser tu
 WHERE tu.team_id IN (
     SELECT team_id
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE user_aadobject_id = '${userAadObjId}'
 )
 GROUP BY tu.user_aadobject_id,tu.LANGUAGE_ID,tu.conversationId
@@ -624,7 +626,7 @@ ORDER BY email;
     try {
       var memberqery = `
 select user_name as title,user_aadobject_id as userAadObjId ,USER_ID as value,STATE as state, CITY as city,COUNTRY as country, DEPARTMENT as department,hasLicense as hasLicense ,email,conversationId,0 AS isAdmin,
-    0 AS isSuperUser from MSTeamsTeamsUsers where tenantid= '${Tenantid}' and hasLicense=1
+    0 AS isSuperUser from dbo.vw_LegacyTeamsUser where tenantid= '${Tenantid}' and hasLicense=1
 
 ;
 `;
@@ -1505,38 +1507,19 @@ select user_name as title,user_aadobject_id as userAadObjId ,USER_ID as value,ST
         }
 
         if (sentToIds != "" && UserDataUpdateID == null) {
-          res = await db.insertDataIntoDB("MSTeamsAssistance", [
-            user.user_id,
-            sentToIds.join(","),
+          // requested_date = server time, trigger_source stored with the request (tenant model)
+          const created = await sosRepo.createRequest({
+            userId: user.user_id,
+            sentToIds,
             sentToNames,
-            "",
-            ts,
-            "",
             teamIds,
-            "null",
-          ]);
-          const updatequerry = `UPDATE MSTeamsAssistance
-SET requested_date = CONVERT(NVARCHAR(23), GETDATE(), 121)
-WHERE id = ${res[0].id}`;
-          var res1 = await db.updateDataIntoDB(updatequerry);
-          if (triggerSource) {
-            // Separate + best-effort: the SOS must never fail because the
-            // trigger_source column (migrations/sos-trigger-source.sql) is missing.
-            try {
-              await db.executeWithRetry(
-                "UPDATE MSTeamsAssistance SET trigger_source = @triggerSource WHERE id = @id",
-                { triggerSource, id: res[0].id },
-                { retries: 1, label: "saveAssistance.trigger_source" },
-              );
-            } catch (err) {
-              console.warn(
-                "[saveAssistance] could not store trigger_source:",
-                err?.message,
-              );
-            }
-          }
+            userLocation: "null",
+            triggerSource: triggerSource || null,
+            tenantId: user.tenantid || null,
+          });
+          res = created ? [created] : [];
         } else {
-          const updatequerry = `update MSTeamsAssistance set UserLocation='${userlocation}' where id=${UserDataUpdateID}`;
+          const updatequerry = `update vw_LegacyAssistance set UserLocation='${userlocation}' where id=${UserDataUpdateID}`;
           res = await db.updateDataIntoDB(updatequerry);
         }
       }
@@ -2075,23 +2058,21 @@ WHERE id = ${res[0].id}`;
     return Promise.resolve(newInc);
   };
   InsertFileIntoDB = async (filedata, userAadObjId) => {
-    let filevalues = Object.keys(filedata).map((key) => filedata[key]);
-
-    const res = await db.insertDataIntoDB("filesdata", filevalues);
+    const [inc_id, File_name, File_size, Blob] = Object.keys(filedata).map((key) => filedata[key]);
+    const res = await incidentRepo.addFile({ inc_id, File_name, File_size, Blob });
 
     console.log(res);
   };
 
   DeleteFile = async (filedata, userAadObjId) => {
-    let deletfile = `delete from filesdata where inc_id=${filedata.inc_id} and File_name='${filedata.filename}'`;
-    const res = await db.updateDataIntoDB(deletfile);
+    const res = await incidentRepo.deleteFile(filedata.inc_id, filedata.filename);
 
     console.log(res);
   };
 
   DeleteNeedAssistanceData = async (id) => {
     if (id) {
-      let DeleteAssistance = `delete from MSTeamsAssistance where id=${id}`;
+      let DeleteAssistance = `delete from vw_LegacyAssistance where id=${id}`;
       const res = await db.updateDataIntoDB(DeleteAssistance);
     }
   };
@@ -2142,10 +2123,10 @@ WHERE id = ${res[0].id}`;
     return Promise.resolve(userTeamInfo);
   };
 
-  getFilterData = async (teamId, source) => {
+  getFilterData = async (teamId, source, tenantScope = false) => {
     let filterData = null;
     try {
-      filterData = await incidentService.getFilterData(teamId, source);
+      filterData = await incidentService.getFilterData(teamId, source, tenantScope);
     } catch (err) {
       processSafetyBotError(err, "", "", "", "error in getFilterData");
     }

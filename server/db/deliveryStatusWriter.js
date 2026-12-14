@@ -4,8 +4,8 @@ const { processSafetyBotError } = require("../models/processError");
 
 // Buffers per-member send results and writes them to the DB in bulk.
 // One flush = one parameterised batch (JSON payload) that:
-//   - updates/inserts the member delivery status (MSTeamsMemberResponses, or
-//     MSTeamsMemberResponsesRecurr for a recurring run)
+//   - updates/inserts the member delivery status (IncidentResponse of run #1, or
+//     of the run for runAt on a recurring incident)
 //   - caches newly created conversation ids
 //   - flags users that blocked the bot
 //   - writes one MessageActivityLog row per member with the final outcome
@@ -37,79 +37,87 @@ const errLenSql = (table, column, variable) => `
   DECLARE ${variable} int = COL_LENGTH('${table}', '${column}');
   SET ${variable} = CASE WHEN ${variable} IS NULL OR ${variable} = -1 THEN 4000 ELSE ${variable} / 2 END;`;
 
-const oneTimeStatusSql = `
-  ${errLenSql("dbo.MSTeamsMemberResponses", "message_delivery_error", "@errLen")}
-  UPDATE r SET
-    is_message_delivered = j.delivered,
-    message_delivery_status = j.status,
-    message_delivery_error = LEFT(j.err, @errLen),
-    LastReminderSentAT = CASE WHEN j.delivered = 1 THEN GETDATE() ELSE NULL END
-  FROM MSTeamsMemberResponses r
-  INNER JOIN @rows j ON r.user_id = j.userId
-  WHERE r.inc_id = @incId;
-
-  INSERT INTO MSTeamsMemberResponses (inc_id, user_id, user_name, is_message_delivered,
-    response, response_value, comment, [timestamp], message_delivery_status,
-    message_delivery_error, LastReminderSentAT)
-  SELECT @incId, j.userId, ISNULL(j.userName, ''), j.delivered, 0, NULL, NULL, NULL,
-    j.status, LEFT(j.err, @errLen), CASE WHEN j.delivered = 1 THEN GETDATE() ELSE NULL END
-  FROM @rows j
-  WHERE NOT EXISTS (SELECT 1 FROM MSTeamsMemberResponses r
-                    WHERE r.inc_id = @incId AND r.user_id = j.userId);`;
-
-const recurringStatusSql = `
-  ${errLenSql("dbo.MSTeamsMemberResponsesRecurr", "message_delivery_error", "@errLen")}
-  UPDATE rr SET
-    is_message_delivered = j.delivered,
-    conversationId = COALESCE(j.convId, rr.conversationId),
-    activityId = COALESCE(j.activityId, rr.activityId),
-    message_delivery_status = j.status,
-    message_delivery_error = LEFT(j.err, @errLen),
-    LastReminderSentAT = CASE WHEN j.delivered = 1 THEN GETDATE() ELSE NULL END
-  FROM MSTeamsMemberResponsesRecurr rr
-  INNER JOIN @rows j ON rr.memberResponsesId = j.mrId
-  WHERE rr.runAt = @runAt;
-
-  INSERT INTO MSTeamsMemberResponsesRecurr (memberResponsesId, runAt, is_message_delivered,
-    response, response_value, comment, conversationId, activityId, message_delivery_status,
-    message_delivery_error, LastReminderSentAT, response_via)
-  SELECT j.mrId, @runAt, j.delivered, 0, NULL, NULL, j.convId, j.activityId, j.status,
-    LEFT(j.err, @errLen), CASE WHEN j.delivered = 1 THEN GETDATE() ELSE NULL END, 'TEAMS'
-  FROM @rows j
-  WHERE j.mrId IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM MSTeamsMemberResponsesRecurr rr
-                    WHERE rr.memberResponsesId = j.mrId AND rr.runAt = @runAt);`;
-
+// Resolves tenant, run (one-time: run #1; recurring: the run for @runAt, created on first use)
+// and the TenantUser of every row. Used by all sections below.
+const preludeSql = (isRecurring) => `
+  DECLARE @tenant nvarchar(64) = (SELECT TenantId FROM dbo.Incident WHERE IncidentId = @incId);
+  DECLARE @run int;
+  ${isRecurring
+    ? `SELECT @run = IncidentRunId FROM dbo.IncidentRun WITH (UPDLOCK, HOLDLOCK) WHERE IncidentId = @incId AND LegacyRunAt = @runAt;
+  IF @run IS NULL
+  BEGIN
+    INSERT dbo.IncidentRun (IncidentId, RunNo, ScheduledFor, LegacyRunAt, StartedOn, Status)
+    SELECT @incId, ISNULL(MAX(RunNo), 0) + 1, TRY_CONVERT(datetime2, @runAt), @runAt, SYSUTCDATETIME(), 'Sent'
+    FROM dbo.IncidentRun WITH (UPDLOCK, HOLDLOCK) WHERE IncidentId = @incId;
+    SET @run = SCOPE_IDENTITY();
+  END`
+    : `SELECT @run = IncidentRunId FROM dbo.IncidentRun WITH (UPDLOCK, HOLDLOCK) WHERE IncidentId = @incId AND RunNo = 1;
+  IF @run IS NULL
+  BEGIN
+    INSERT dbo.IncidentRun (IncidentId, RunNo, ScheduledFor, StartedOn, Status) VALUES (@incId, 1, SYSUTCDATETIME(), SYSUTCDATETIME(), 'Sent');
+    SET @run = SCOPE_IDENTITY();
+  END`}
+  DECLARE @map TABLE (k varchar(255) PRIMARY KEY, TenantUserId int);
+  ${isRecurring
+    ? `INSERT @map SELECT CAST(j.mrId AS varchar(255)), MIN(r.TenantUserId)
+  FROM @rows j JOIN dbo.IncidentRecipient r ON r.IncidentRecipientId = j.mrId AND r.IncidentId = @incId
+  GROUP BY j.mrId;`
+    : `INSERT @map SELECT j.userId, MIN(u.TenantUserId)
+  FROM @rows j JOIN dbo.TenantUser u ON (u.BotUserId = j.userId OR u.AadObjectId = j.aad)
+   AND (@tenant IS NULL OR u.TenantId = @tenant)
+  WHERE j.userId IS NOT NULL GROUP BY j.userId;
+  -- legacy inserted a response row for unknown members: they become recipients
+  INSERT dbo.IncidentRecipient (IncidentId, TenantUserId)
+  SELECT DISTINCT @incId, m.TenantUserId FROM @map m
+  WHERE NOT EXISTS (SELECT 1 FROM dbo.IncidentRecipient r WHERE r.IncidentId = @incId AND r.TenantUserId = m.TenantUserId);`}`;
+const keyOf = (isRecurring) => (isRecurring ? "CAST(j.mrId AS varchar(255))" : "j.userId");
+const statusSql = (isRecurring) => `
+  UPDATE x SET
+    IsDelivered = j.delivered,
+    ${isRecurring ? "ConversationId = COALESCE(j.convId, x.ConversationId), ActivityId = COALESCE(j.activityId, x.ActivityId)," : ""}
+    DeliveryStatus = j.status,
+    DeliveryError = j.err,
+    LastReminderOn = CASE WHEN j.delivered = 1 THEN GETDATE() ELSE NULL END,
+    UpdatedOn = SYSUTCDATETIME()
+  FROM dbo.IncidentResponse x
+  JOIN @map m ON m.TenantUserId = x.TenantUserId
+  JOIN @rows j ON ${keyOf(isRecurring)} = m.k
+  WHERE x.IncidentRunId = @run;
+  INSERT INTO dbo.IncidentResponse (IncidentRunId, TenantUserId, UserNameSnapshot, IsDelivered, DeliveryStatus, DeliveryError,
+    ConversationId, ActivityId, HasResponded, LastReminderOn, ResponseVia)
+  SELECT @run, m.TenantUserId, j.userName, j.delivered, j.status, j.err,
+    ${isRecurring ? "j.convId, j.activityId" : "NULL, NULL"}, 0,
+    CASE WHEN j.delivered = 1 THEN GETDATE() ELSE NULL END, ${isRecurring ? "'TEAMS'" : "NULL"}
+  FROM @rows j JOIN @map m ON ${keyOf(isRecurring)} = m.k
+  WHERE NOT EXISTS (SELECT 1 FROM dbo.IncidentResponse x WHERE x.IncidentRunId = @run AND x.TenantUserId = m.TenantUserId);`;
 const usersSql = `
-  UPDATE u SET conversationId = j.convId
-  FROM MSTeamsTeamsUsers u
-  INNER JOIN @rows j ON u.user_id = j.userId
-  WHERE j.newConv = 1 AND j.convId IS NOT NULL;
-
-  UPDATE u SET BotBlockedByUser = 1
-  FROM MSTeamsTeamsUsers u
-  INNER JOIN @rows j ON u.user_id = j.userId
-  WHERE j.blocked = 1;`;
-
-const activityLogSql = `
+  UPDATE u SET ConversationId = j.convId, UpdatedOn = SYSUTCDATETIME()
+  FROM dbo.TenantUser u
+  INNER JOIN @rows j ON u.BotUserId = j.userId
+  WHERE j.newConv = 1 AND j.convId IS NOT NULL AND (@tenant IS NULL OR u.TenantId = @tenant);
+  UPDATE u SET BotBlockedByUser = 1, UpdatedOn = SYSUTCDATETIME()
+  FROM dbo.TenantUser u
+  INNER JOIN @rows j ON u.BotUserId = j.userId
+  WHERE j.blocked = 1 AND (@tenant IS NULL OR u.TenantId = @tenant);`;
+const activityLogSql = (isRecurring) => `
   ${errLenSql("dbo.MessageActivityLog", "FailureReason", "@logErrLen")}
   INSERT INTO MessageActivityLog (UserId, MessageSentVia, RecipientContact, IncidentId,
     DeliveryStatus, MessageType, MessageContent, UserResponse, FailureReason,
-    EventDateTime, LogEntryCreatedAt, NOTIFICATION_CHARGES)
+    EventDateTime, LogEntryCreatedAt, NOTIFICATION_CHARGES, TenantId, IncidentRef, IncidentRunId, TenantUserId)
   SELECT ISNULL(j.aad, ''), 'TEAMS', '', @incIdText, j.logStatus, @messageType,
-    @messageContent, '', LEFT(ISNULL(j.err, ''), @logErrLen), j.eventTime, GETDATE(), ''
-  FROM @rows j
+    @messageContent, '', LEFT(ISNULL(j.err, ''), @logErrLen), j.eventTime, GETDATE(), '',
+    @tenant, @incId, @run, m.TenantUserId
+  FROM @rows j LEFT JOIN @map m ON ${keyOf(isRecurring)} = m.k
   WHERE j.logStatus IS NOT NULL;`;
-
 const buildBatchSql = (isRecurring, includeExtras) => `
   SET XACT_ABORT ON;
   ${ROWS_TABLE}
   BEGIN TRAN;
-  ${isRecurring ? recurringStatusSql : oneTimeStatusSql}
+  ${preludeSql(isRecurring)}
+  ${statusSql(isRecurring)}
   ${includeExtras ? usersSql : ""}
-  ${includeExtras ? activityLogSql : ""}
+  ${includeExtras ? activityLogSql(isRecurring) : ""}
   COMMIT TRAN;`;
-
 const toRow = (r) => ({
   u: r.userId != null ? String(r.userId) : null,
   n: r.userName ?? null,

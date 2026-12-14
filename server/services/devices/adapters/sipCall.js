@@ -9,7 +9,7 @@
  * POST /devices/sip-probe (devices/publicRoutes.js): 404/480/484/486/603 = reachable,
  * 401/407 = credentials rejected, 403 = refused, no answer = unreachable.
  *
- * Every call placed counts toward MSTeamsInstallationDetails.SENT_VOICE_CALL_COUNT.
+ * Every call placed counts toward dbo.vw_LegacyInstallation.SENT_VOICE_CALL_COUNT.
  */
 const { trimSlash } = require("./http");
 

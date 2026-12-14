@@ -10,126 +10,51 @@ const { runGuardedJob } = require("../utils/jobGuard");
     async () => {
   try {
     // Get all active teams from database
+    // Tenant model: a trial subscription covers the whole tenant, so a tenant whose trial
+    // started > 75 days ago (first install) is removed as a whole (same data the per-team job removed,
+    // plus its SOS requests, which reference the tenant users).
     const teamsQuery = `
-      
-	BEGIN TRY
-
+SET XACT_ABORT ON;
+BEGIN TRY
     BEGIN TRANSACTION;
 
-    ---------------------------------------------------
-    -- Store Team IDs
-    ---------------------------------------------------
-    DECLARE @TeamIds TABLE (TEAM_ID NVARCHAR(255));
+    DECLARE @T TABLE (TenantId nvarchar(64) PRIMARY KEY);
+    INSERT INTO @T (TenantId)
+    SELECT t.TenantId
+    FROM dbo.Tenant t
+    JOIN dbo.TenantSubscription s ON s.TenantId = t.TenantId AND s.IsCurrent = 1
+    WHERE s.SubscriptionType IN (2)
+      AND COALESCE(t.InstalledOn, t.CreatedOn) < DATEADD(DAY, -75, GETDATE());
 
-    INSERT INTO @TeamIds (TEAM_ID)
-    SELECT MID.team_id
-    FROM MSTeamsInstallationDetails MID
-    INNER JOIN MSTeamsSubscriptionDetails MSD
-        ON MID.SubscriptionDetailsId = MSD.ID
-    WHERE 
-        MSD.SubscriptionType IN (2)
-        AND MID.created_date < DATEADD(DAY, -75, GETDATE());
+    DECLARE @I TABLE (IncidentId int PRIMARY KEY);
+    INSERT INTO @I SELECT IncidentId FROM dbo.Incident WHERE TenantId IN (SELECT TenantId FROM @T);
 
-    ---------------------------------------------------
-    -- Store Incident IDs
-    ---------------------------------------------------
-    DECLARE @IncidentIds TABLE (INC_ID BIGINT);
+    -- incident logs, then incidents (runs, recipients, responses, targets, files, schedule cascade)
+    DELETE FROM dbo.MessageActivityLog WHERE IncidentRef IN (SELECT IncidentId FROM @I);
+    DELETE FROM dbo.Incident WHERE IncidentId IN (SELECT IncidentId FROM @I);
 
-    INSERT INTO @IncidentIds (INC_ID)
-    SELECT id
-    FROM MSTeamsIncidents
-    WHERE team_id IN (
-        SELECT TEAM_ID FROM @TeamIds
-    );
+    -- SOS (recipients / rule users cascade)
+    DELETE FROM dbo.SosRequest WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.SosResponderRule WHERE TenantId IN (SELECT TenantId FROM @T);
 
-    ---------------------------------------------------
-    -- CHILD TABLES FIRST
-    ---------------------------------------------------
+    -- teams (team members cascade), admins, preferences (cascade), users
+    DELETE FROM dbo.TenantAlertChannel WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.Team WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.TenantAdmin WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.TenantUser WHERE TenantId IN (SELECT TenantId FROM @T);
 
-    -- MSTeamsMemberResponsesRecurr
-    DELETE MMRR
-    FROM MSTeamsMemberResponsesRecurr MMRR
-    INNER JOIN MSTeamsMemberResponses MMR
-        ON MMRR.memberResponsesId = MMR.id
-    WHERE MMR.inc_id IN (
-        SELECT INC_ID FROM @IncidentIds
-    );
-
-    -- MSTeamsMemberResponses
-    DELETE FROM MSTeamsMemberResponses
-    WHERE inc_id IN (
-        SELECT INC_ID FROM @IncidentIds
-    );
-
-    -- FilesData
-    DELETE FROM FilesData
-    WHERE inc_id IN (
-        SELECT INC_ID FROM @IncidentIds
-    );
-
-    -- MessageActivityLog
-    DELETE FROM MessageActivityLog
-    WHERE IncidentId IN (
-        SELECT INC_ID FROM @IncidentIds
-    );
-
-    -- SETTINGS
-    DELETE FROM [SETTINGS]
-    WHERE TEAM_ID IN (
-        SELECT TEAM_ID FROM @TeamIds
-    );
-
-    -- MSTeamsSOSResponder
-    DELETE FROM MSTeamsSOSResponder
-    WHERE TEAM_ID IN (
-        SELECT TEAM_ID FROM @TeamIds
-    );
-
-    -- MSTeamsTeamsUsers
-    DELETE FROM MSTeamsTeamsUsers
-    WHERE team_id IN (
-        SELECT TEAM_ID FROM @TeamIds
-    );
-
-    ---------------------------------------------------
-    -- PARENT TABLES
-    ---------------------------------------------------
-
-    -- MSTeamsIncidents
-    DELETE FROM MSTeamsIncidents
-    WHERE id IN (
-        SELECT INC_ID FROM @IncidentIds
-    );
-
-    -- MSTeamsInstallationDetails
-    DELETE FROM MSTeamsInstallationDetails
-    WHERE team_id IN (
-        SELECT TEAM_ID FROM @TeamIds
-    );
-
-    -- MSTeamsSubscriptionDetails
-    DELETE MSD
-    FROM MSTeamsSubscriptionDetails MSD
-    WHERE MSD.SubscriptionType IN (2)
-    AND NOT EXISTS (
-        SELECT 1
-        FROM MSTeamsInstallationDetails MID
-        WHERE MID.SubscriptionDetailsId = MSD.ID
-    );
+    -- settings, usage, subscription (all rows), tenant
+    DELETE FROM dbo.TenantSetting WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.TenantUsage WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.TenantSubscription WHERE TenantId IN (SELECT TenantId FROM @T);
+    DELETE FROM dbo.Tenant WHERE TenantId IN (SELECT TenantId FROM @T);
 
     COMMIT TRANSACTION;
-
-    PRINT 'All old trial team data deleted successfully';
-
+    SELECT COUNT(*) AS deletedTenants FROM @T;
 END TRY
 BEGIN CATCH
-
-    ROLLBACK TRANSACTION;
-
-    SELECT 
-        ERROR_MESSAGE() AS ErrorMessage,
-        ERROR_LINE() AS ErrorLine;
-
+    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+    SELECT ERROR_MESSAGE() AS ErrorMessage, ERROR_LINE() AS ErrorLine;
 END CATCH;
     `;
     const data = await db.getDataFromDB(teamsQuery);

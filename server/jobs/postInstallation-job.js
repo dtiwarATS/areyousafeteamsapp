@@ -60,7 +60,7 @@ const { processSafetyBotError } = require("../models/processError");
                 `sendig  proactive messaage to ${job.user_id} successfully`
               );
               await incidentService.updatepostSentPostInstallationFlag(
-                job.id,
+                job.user_tenant_id,
                 job.user_obj_id,
                 subcriptionMessage
               );
@@ -112,8 +112,8 @@ const { processSafetyBotError } = require("../models/processError");
     }
 
     return ` select * from (
-        select *,(select COUNT(*) from MSTeamsIncidents where team_id=MSTeamsInstallationDetails.team_id) incidentcount
-        from MSTeamsInstallationDetails 
+        select *,(select COUNT(*) from dbo.vw_LegacyIncident where team_id=dbo.vw_LegacyInstallation.team_id) incidentcount
+        from dbo.vw_LegacyInstallation 
         where ${sqlWhere}  and uninstallation_date is null
         )temp where incidentcount<=0 and team_id is not null and team_id != ''`;
   };

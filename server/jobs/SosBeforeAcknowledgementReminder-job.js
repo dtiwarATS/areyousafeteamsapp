@@ -33,12 +33,12 @@ const { buildIncomingSosOfficerCopy } = require("../utils/desktopSosChatCopy");
 
     const pendingSos = await db.getDataFromDB(`
       SELECT TOP 1 1 AS hasWork
-      FROM MSTeamsAssistance a
+      FROM vw_LegacyAssistance a
       WHERE a.LastUpdatedDateTime >= DATEADD(DAY, -7, GETDATE())
         AND a.FIRST_RESPONDER IS NULL
         AND a.FIRST_RESPONDER_RESPONDED_AT IS NULL
         AND (a.status IS NULL OR a.status <> 'Closed')
-        AND EXISTS (SELECT 1 FROM MSTeamsTeamsUsers tu
+        AND EXISTS (SELECT 1 FROM dbo.vw_LegacyTeamsUser tu
                     WHERE tu.user_id = a.user_id
                       AND ${activeTeamSql("tu.team_id")})
     `);
@@ -82,23 +82,23 @@ const { buildIncomingSosOfficerCopy } = require("../utils/desktopSosChatCopy");
     t.user_tenant_id,
     t.NotifyNoResponseBeforeAcknowledgementMessage,
     t.SOS_REMINDER_BEFORE_ACKNOWLEDGEMENT_UPDATED_AT
-FROM MSTeamsAssistance a
+FROM vw_LegacyAssistance a
 
 -- ✅ Get initiator name (single row)
 OUTER APPLY (
     SELECT TOP 1 user_name
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE user_id = a.user_id
 ) u
 
 -- ✅ Get ONE eligible team config (single row); skip expired subscriptions
 OUTER APPLY (
     SELECT TOP 1 t.*
-    FROM MSTeamsTeamsUsers tu
-    INNER JOIN MSTeamsInstallationDetails t
+    FROM dbo.vw_LegacyTeamsUser tu
+    INNER JOIN dbo.vw_LegacyInstallation t
         ON t.team_id = tu.team_id
         AND t.uninstallation_date IS NULL
-    INNER JOIN MSTeamsSubscriptionDetails sd
+    INNER JOIN dbo.vw_LegacySubscription sd
         ON sd.ID = t.SubscriptionDetailsId
     WHERE tu.user_id = a.user_id
       AND t.IsReminderEnabledBeforeAcknowledgement = 1
@@ -159,7 +159,7 @@ AND a.requested_date <= DATEADD(MINUTE, 5, t.SOS_REMINDER_BEFORE_ACKNOWLEDGEMENT
             // Check if already responded (double-check)
             // const checkResponseQuery = `
             //   SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT, status
-            //   FROM MSTeamsAssistance
+            //   FROM vw_LegacyAssistance
             //   WHERE id = ${assistanceId}
             // `;
             //const currentState = await db.getDataFromDB(checkResponseQuery);
@@ -214,7 +214,7 @@ AND a.requested_date <= DATEADD(MINUTE, 5, t.SOS_REMINDER_BEFORE_ACKNOWLEDGEMENT
             // Get initiator user info
             const initiatorQuery = `
               SELECT top 1 user_id, user_name, user_aadobject_id, DYNAMIC_LOCATION
-              FROM MSTeamsTeamsUsers
+              FROM dbo.vw_LegacyTeamsUser
               WHERE user_id = '${initiatorUserId}'
             `;
             const initiatorResult = await db.getDataFromDB(initiatorQuery);
@@ -250,7 +250,7 @@ AND a.requested_date <= DATEADD(MINUTE, 5, t.SOS_REMINDER_BEFORE_ACKNOWLEDGEMENT
         user_name,
         user_aadobject_id,
         conversationId
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE user_id IN (${responderIdsStr})
 )
 
@@ -267,8 +267,8 @@ OUTER APPLY (
     SELECT TOP 1
         t.serviceUrl,
         t.user_tenant_id
-    FROM MSTeamsTeamsUsers tu
-    INNER JOIN MSTeamsInstallationDetails t
+    FROM dbo.vw_LegacyTeamsUser tu
+    INNER JOIN dbo.vw_LegacyInstallation t
         ON t.team_id = tu.team_id
         AND t.uninstallation_date IS NULL
     WHERE tu.user_id = u.user_id
@@ -429,7 +429,7 @@ WHERE t.serviceUrl IS NOT NULL
             // Update reminder tracking
             const newReminderCount = reminderCount + 1;
             const updateQuery = `
-              UPDATE MSTeamsAssistance 
+              UPDATE vw_LegacyAssistance 
               SET BeforeAcknowledgementReminderCount = ${newReminderCount},
                   BeforeAcknowledgementLastReminderSentAt = GETDATE(),
                   LastUpdatedDateTime = GETDATE()
@@ -493,8 +493,8 @@ WHERE t.serviceUrl IS NOT NULL
       // Check if already notified (to avoid duplicate notifications)
       const checkQuery = `
         SELECT BeforeAcknowledgementReminderCount, MaxReminderCountBeforeAcknowledgement
-        FROM MSTeamsAssistance a
-        INNER JOIN MSTeamsInstallationDetails t ON (
+        FROM vw_LegacyAssistance a
+        INNER JOIN dbo.vw_LegacyInstallation t ON (
           t.team_id IN (SELECT value FROM STRING_SPLIT(a.team_ids, ',', 1))
         )
         WHERE a.id = ${assistanceId}
@@ -507,7 +507,7 @@ WHERE t.serviceUrl IS NOT NULL
       // Get initiator user info
       const initiatorQuery = `
         SELECT user_id, user_name, user_aadobject_id
-        FROM MSTeamsTeamsUsers
+        FROM dbo.vw_LegacyTeamsUser
         WHERE user_id = '${initiatorUserId}'
       `;
       const initiatorResult = await db.getDataFromDB(initiatorQuery);
@@ -587,7 +587,7 @@ WHERE t.serviceUrl IS NOT NULL
         `SOS ${assistanceId}: Initiator notification sent successfully`,
       );
       const updateQuery = `
-              UPDATE MSTeamsAssistance 
+              UPDATE vw_LegacyAssistance 
               SET BeforeAcknowledgementNoResponseCount =1,
                   LastUpdatedDateTime = GETDATE()
               WHERE id = ${assistanceId}

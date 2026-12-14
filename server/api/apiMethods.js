@@ -155,7 +155,7 @@ const sendDirectMessageCard = async (
       err.code == "ConversationBlockedByUser" ||
       err.status == "User blocked the conversation with the bot."
     ) {
-      let sqlUpdateBlockedByUser = `UPDATE MSTeamsTeamsUsers set BotBlockedByUser=1 where user_aadobject_id='${teamMember?.aadObjectId}'`;
+      let sqlUpdateBlockedByUser = `UPDATE vw_LegacyTeamsUser set BotBlockedByUser=1 where user_aadobject_id='${teamMember?.aadObjectId}'`;
       db.getDataFromDB(sqlUpdateBlockedByUser, teamMember?.aadObjectId);
       sendErrorEmail = false;
     }
@@ -195,7 +195,7 @@ const sendMultipleDirectMessageCard = async (
       err.code == "ConversationBlockedByUser" ||
       err.status == "User blocked the conversation with the bot."
     ) {
-      let sqlUpdateBlockedByUser = `UPDATE MSTeamsTeamsUsers set BotBlockedByUser=1 where user_aadobject_id='${teamMember?.aadObjectId}'`;
+      let sqlUpdateBlockedByUser = `UPDATE vw_LegacyTeamsUser set BotBlockedByUser=1 where user_aadobject_id='${teamMember?.aadObjectId}'`;
       db.getDataFromDB(sqlUpdateBlockedByUser, teamMember?.aadObjectId);
       sendErrorEmail = false;
     }
@@ -535,7 +535,7 @@ const sendProactiveMessaageToUserAsync = async (
               err.code == "BotDisabledByTenant" ||
               err.status == "User blocked the conversation with the bot."
             ) {
-              let sqlUpdateBlockedByUser = `UPDATE MSTeamsTeamsUsers set BotBlockedByUser=1 where user_id='${members[0]?.id}'`;
+              let sqlUpdateBlockedByUser = `UPDATE vw_LegacyTeamsUser set BotBlockedByUser=1 where user_id='${members[0]?.id}'`;
               db.getDataFromDB(sqlUpdateBlockedByUser, members[0]?.id);
               sendErrorEmail = false;
             }
@@ -747,7 +747,7 @@ const sendProactiveMessaageToUser = async (
       err?.message == "The tenant admin disabled this bot" ||
       err?.message == "Tenant is deprovisioned."
     ) {
-      // let sqlUpdateBlockedByUser = `UPDATE MSTeamsTeamsUsers set BotBlockedByUser=1 where user_aadobject_id='${teamMember?.aadObjectId}'`;
+      // let sqlUpdateBlockedByUser = `UPDATE vw_LegacyTeamsUser set BotBlockedByUser=1 where user_aadobject_id='${teamMember?.aadObjectId}'`;
       // db.getDataFromDB(sqlUpdateBlockedByUser, teamMember?.aadObjectId);
       sendErrorEmail = false;
     }

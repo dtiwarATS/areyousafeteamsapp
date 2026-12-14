@@ -140,13 +140,13 @@ if (process.env.isLocal == "false") {
   shouldStartCronScheduler()
     .then((startScheduler) => {
       if (startScheduler) {
-        initJob();
+        //initJob();
       }
       logSchedulerDiagnostics();
     })
     .catch((err) => {
       console.error("[Cron] Scheduler startup failed:", err?.message || err);
-      initJob();
+      //initJob();
       logSchedulerDiagnostics();
     });
 }

@@ -58,7 +58,7 @@ const toGroup = (row, { withSecrets = false } = {}) => {
 
 const getTenantIdForTeam = async (teamId) => {
   const r = await q(
-    `SELECT TOP 1 user_tenant_id FROM MSTeamsInstallationDetails WHERE team_id = @teamId`,
+    `SELECT TOP 1 user_tenant_id FROM dbo.vw_LegacyInstallation WHERE team_id = @teamId`,
     { teamId: { type: sql.VarChar(100), value: String(teamId || "") } },
     "getTenantIdForTeam",
   );
@@ -75,7 +75,7 @@ const getTeamRole = async (userId, teamId) => {
     `SELECT TOP 1 user_tenant_id,
        MAX(CASE WHEN user_obj_id = @u OR super_users LIKE @like THEN 1 ELSE 0 END) OVER () AS is_admin,
        MAX(CASE WHEN WHO_CAN_CREATE_INCIDENT LIKE @like THEN 1 ELSE 0 END) OVER () AS can_create
-     FROM MSTeamsInstallationDetails
+     FROM dbo.vw_LegacyInstallation
      WHERE team_id = @t AND uninstallation_date IS NULL`,
     {
       u: { type: sql.VarChar(255), value: String(userId) },
@@ -267,7 +267,7 @@ const regeneratePublicId = async (tenantId, type, user) => {
 const listTenantUsersWithDeskPhone = async (tenantId) => {
   const r = await q(
     `SELECT u.user_aadobject_id AS aadId, MAX(u.user_name) AS name, MAX(u.email) AS email, MAX(p.phone) AS phone
-     FROM MSTeamsTeamsUsers u
+     FROM dbo.vw_LegacyTeamsUser u
      LEFT JOIN DEVICE_DESK_PHONE p ON p.tenant_id = @tenantId AND p.user_aadobject_id = u.user_aadobject_id
      WHERE u.tenantid = @tenantId AND u.hasLicense = 1 AND u.user_aadobject_id IS NOT NULL
      GROUP BY u.user_aadobject_id
@@ -281,7 +281,7 @@ const listTenantUsersWithDeskPhone = async (tenantId) => {
 const deskPhoneStats = async (tenantId) => {
   const r = await q(
     `SELECT COUNT(*) AS total, SUM(CASE WHEN p.phone IS NOT NULL THEN 1 ELSE 0 END) AS withPhone
-     FROM (SELECT DISTINCT user_aadobject_id FROM MSTeamsTeamsUsers
+     FROM (SELECT DISTINCT user_aadobject_id FROM dbo.vw_LegacyTeamsUser
            WHERE tenantid = @tenantId AND hasLicense = 1 AND user_aadobject_id IS NOT NULL) u
      LEFT JOIN DEVICE_DESK_PHONE p ON p.tenant_id = @tenantId AND p.user_aadobject_id = u.user_aadobject_id`,
     { tenantId: { type: sql.VarChar(255), value: tenantId } },
@@ -325,7 +325,7 @@ const getDeskPhonesForUsers = async (tenantId, aadIds) => {
   if (!ids.length) return [];
   const r = await q(
     `SELECT p.user_aadobject_id AS aadId, p.phone,
-       (SELECT TOP 1 u.user_name FROM MSTeamsTeamsUsers u
+       (SELECT TOP 1 u.user_name FROM dbo.vw_LegacyTeamsUser u
         WHERE u.tenantid = @tenantId AND u.user_aadobject_id = p.user_aadobject_id) AS name
      FROM DEVICE_DESK_PHONE p
      WHERE p.tenant_id = @tenantId AND p.user_aadobject_id IN (SELECT value FROM OPENJSON(@ids))`,
@@ -472,9 +472,9 @@ const getDeliverySummaries = async (userId, incIds) => {
      FROM (
        SELECT d.incident_id, ${STATUS_SQL} AS st
        FROM INCIDENT_DEVICE_RECIPIENT d
-       JOIN MSTeamsIncidents i ON i.id = d.incident_id
+       JOIN dbo.vw_LegacyIncident i ON i.id = d.incident_id
        WHERE d.incident_id IN (SELECT value FROM OPENJSON(@ids))
-         AND EXISTS (SELECT 1 FROM MSTeamsTeamsUsers u WHERE u.team_id = i.team_id AND u.user_aadobject_id = @u)
+         AND EXISTS (SELECT 1 FROM dbo.vw_LegacyTeamsUser u WHERE u.tenantid = i.TenantId AND u.user_aadobject_id = @u)
      ) x
      GROUP BY x.incident_id`,
     {
@@ -495,10 +495,10 @@ const getDeliveryDetails = async (userId, incId) => {
   const r = await q(
     `SELECT d.group_id, d.device_ref, d.device_label, ${STATUS_SQL} AS st, d.send_error, d.sent_at,
        g.type, g.name AS group_name, g.devices_json, p.phone AS desk_phone,
-       CASE WHEN EXISTS (SELECT 1 FROM MSTeamsTeamsUsers u WHERE u.team_id = i.team_id AND u.user_aadobject_id = @u)
+       CASE WHEN EXISTS (SELECT 1 FROM dbo.vw_LegacyTeamsUser u WHERE u.tenantid = i.TenantId AND u.user_aadobject_id = @u)
             THEN 1 ELSE 0 END AS allowed
      FROM INCIDENT_DEVICE_RECIPIENT d
-     JOIN MSTeamsIncidents i ON i.id = d.incident_id
+     JOIN dbo.vw_LegacyIncident i ON i.id = d.incident_id
      LEFT JOIN DEVICE_GROUP g ON g.id = d.group_id
      LEFT JOIN DEVICE_DESK_PHONE p ON p.tenant_id = g.tenant_id AND d.device_ref = 'user:' + p.user_aadobject_id
      WHERE d.incident_id = @inc`,
@@ -542,7 +542,7 @@ const getIncidentRecipients = async (incidentId, ref) => {
 const incrementVoiceCallCount = async (tenantId) => {
   if (!tenantId) return;
   await q(
-    `UPDATE MSTeamsInstallationDetails
+    `UPDATE vw_LegacyInstallation
      SET SENT_VOICE_CALL_COUNT = ISNULL(SENT_VOICE_CALL_COUNT, 0) + 1
      WHERE user_tenant_id = @tenantId AND ISNULL(isDeleted, 0) = 0`,
     { tenantId: { type: sql.VarChar(255), value: tenantId } },

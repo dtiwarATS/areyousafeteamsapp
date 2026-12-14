@@ -13,7 +13,7 @@ const {
 } = require("../utils");
 const sql = require("mssql");
 const { runGuardedJob, processConcurrently } = require("../utils/jobGuard");
-const { activeTeamSql } = require("../utils/activeTenantFilter");
+const { activeTeamSql, activeTenantSql } = require("../utils/activeTenantFilter");
 
 // Due incidents processed in parallel (keeps the small DB from being flooded).
 const RECURR_INCIDENT_CONCURRENCY = 2;
@@ -32,11 +32,11 @@ const RECURR_INCIDENT_CONCURRENCY = 2;
   let sqlJob = `SELECT A.ID AS INC_ID, B.ID AS SUB_EVENT_ID, B.CRON, B.TIMEZONE, A.INC_TYPE AS incType, A.INC_NAME, A.INC_NAME incTitle,A.IS_DRILL,A.TRANSLATED_TEXT_JSON, A.CREATED_BY AS createdById, 
     A.CREATED_BY_NAME AS createdByName, A.TEAM_ID, A.CHANNEL_ID, A.EVENT_START_DATE eventStartDate, A.EVENT_START_TIME eventStartTime, A.EVENT_END_DATE eventEndDate, A.EVENT_END_TIME eventEndTime, B.RUN_AT runAt 
     ,A.inc_type_id incTypeId, A.additionalInfo, A.travelUpdate, A.contactInfo, A.situation,A.RESPONSE_TYPE, A.RESPONSE_OPTIONS
-    FROM MSTEAMSINCIDENTS A 
-    LEFT JOIN MSTEAMS_SUB_EVENT B ON A.ID = B.INC_ID 
+    FROM dbo.vw_LegacyIncident A 
+    LEFT JOIN dbo.vw_LegacySubEvent B ON A.ID = B.INC_ID 
     WHERE A.INC_TYPE = 'recurringIncident' AND CONVERT(DATETIME,'${currentDateTime}') >= CONVERT(DATETIME, B.RUN_AT)
     AND (A.IS_DELETED = 0 OR A.IS_DELETED IS NULL) AND A.INC_STATUS_ID != 2 AND isSavedAsDraft <> 1
-    AND ${activeTeamSql("A.TEAM_ID")}`;
+    AND ${activeTenantSql("A.TenantId")}`;
 
   let jobsToBeExecutedArr = await db.getDataFromDB(sqlJob);
   log.addLog(`jobsToBeExecutedArr length - ${jobsToBeExecutedArr?.length}`);
@@ -106,11 +106,12 @@ const RECURR_INCIDENT_CONCURRENCY = 2;
           }
 
           log.addLog(`usrTZCurrentTime: ${nowInTz.format("YYYY-MM-DD HH:mm")}`);
-          let eventMembersSql = `select distinct A.[id] memberResponsesId, A.[user_id] id, A.[user_name] name, U.conversationId, U.user_aadobject_id as userAadObjId,
-          (select top 1 email from MSTeamsTeamsUsers where user_id = U.user_id) 'email'
-          from MSTeamsMemberResponses A
-          LEFT JOIN MSTeamsTeamsUsers U on a.user_id = u.user_id 
-          where inc_id = ${incId} and U.team_id='${teamId}'`;
+          // recurring runs send to the incident's fixed recipient list (active tenant users; teams are only a filter)
+          let eventMembersSql = `select A.[id] memberResponsesId, A.[user_id] id, A.[user_name] name, U.ConversationId conversationId,
+          U.AadObjectId as userAadObjId, U.Email 'email'
+          from vw_LegacyMemberResponse A
+          JOIN dbo.TenantUser U on U.TenantUserId = A.TenantUserId AND U.IsActive = 1
+          where A.inc_id = ${Number(incId)}`;
           let eventMembers = await db.getDataFromDB(eventMembersSql);
 
           if (eventMembers?.length > 0) {
@@ -130,8 +131,8 @@ const RECURR_INCIDENT_CONCURRENCY = 2;
             // Claim this occurrence exactly once: only the run that moves RUN_AT
             // from the value it read gets to send (awaited + retried).
             const claim = await db.executeWithRetry(
-              `UPDATE MSTEAMS_SUB_EVENT SET LAST_RUN_AT = @runAt, RUN_AT = @nextRunAt, COMPLETED = 1
-               WHERE ID = @subEventId AND RUN_AT = @runAt`,
+              `UPDATE dbo.IncidentSchedule SET LastRunAt = TRY_CONVERT(datetime2, @runAt), NextRunAt = TRY_CONVERT(datetime2, @nextRunAt), IsCompleted = 1
+               WHERE IncidentId = @subEventId AND dbo.fnIsoZ(NextRunAt) = @runAt`,
               {
                 runAt: { type: sql.VarChar(512), value: job.runAt },
                 nextRunAt: { type: sql.VarChar(512), value: nextRunAtUTC },

@@ -1,6 +1,6 @@
 /**
  * SOS raised by a system (Alarms & Sensors device group) instead of a person.
- * MSTeamsAssistance.user_id is NOT NULL, so such SOS rows store
+ * vw_LegacyAssistance.user_id is NOT NULL, so such SOS rows store
  *   user_id = "system:alarm:<DEVICE_GROUP.public_id>"
  * and the same value travels as the "requester" AAD id in SOS cards / sockets.
  * Requester-only steps (notifying / @mentioning the requester) are skipped for these.
@@ -13,7 +13,7 @@ const systemRequesterId = (publicId) => `${SYSTEM_PREFIX}${publicId}`;
 
 const systemDisplayName = (groupName) => `${String(groupName || "Alarm").trim()} (Alarm)`;
 
-/** Synthetic requester row, shaped like a MSTeamsTeamsUsers row. */
+/** Synthetic requester row, shaped like a dbo.vw_LegacyTeamsUser row. */
 const systemRequester = (publicId, groupName, locationText) => ({
   user_id: systemRequesterId(publicId),
   user_aadobject_id: systemRequesterId(publicId),

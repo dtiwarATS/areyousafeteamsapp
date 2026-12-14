@@ -7,7 +7,7 @@ const { AYSLog } = require("../utils/log");
 const { processSafetyBotError } = require("../models/processError");
 const { getFilesByIncId } = require("../db/dbOperations");
 const { runGuardedJob } = require("../utils/jobGuard");
-const { activeTeamSql } = require("../utils/activeTenantFilter");
+const { activeTeamSql, activeTenantSql } = require("../utils/activeTenantFilter");
 
 // Safety net for one-time safety checks: members whose delivery status was
 // never written (app restart / crash mid-send, lost DB write) are sent again.
@@ -34,20 +34,20 @@ const CANDIDATES_SQL = `
     inc.CREATED_BY_NAME AS createdByName, inc.GUIDANCE AS incGuidance, inc.additionalInfo,
     inc.travelUpdate, inc.contactInfo, inc.situation, inc.RESPONSE_TYPE AS responseType,
     inc.RESPONSE_OPTIONS AS responseOptions, inc.IS_DRILL, inc.TRANSLATED_TEXT_JSON,
-    (SELECT TOP 1 tu.user_id FROM MSTeamsTeamsUsers tu
+    (SELECT TOP 1 tu.user_id FROM dbo.vw_LegacyTeamsUser tu
       WHERE tu.user_aadobject_id = inc.created_by) AS createdByUserId
-  FROM MSTeamsIncidents inc
-  WHERE inc.id > (SELECT MAX(id) - ${RECENT_INCIDENT_IDS} FROM MSTeamsIncidents)
+  FROM dbo.vw_LegacyIncident inc
+  WHERE inc.id > (SELECT MAX(id) - ${RECENT_INCIDENT_IDS} FROM dbo.vw_LegacyIncident)
     AND inc.inc_type = 'onetime'
     AND (inc.IS_DELETED = 0 OR inc.IS_DELETED IS NULL)
     AND ISNULL(inc.isSavedAsDraft, 0) <> 1
     AND ISNULL(inc.INC_STATUS_ID, 0) <> 2
-    AND ${activeTeamSql("inc.team_id")}
+    AND ${activeTenantSql("inc.TenantId")}
     AND TRY_CAST(inc.created_date AS datetime)
         BETWEEN DATEADD(hour, -6, GETUTCDATE()) AND DATEADD(minute, -30, GETUTCDATE())
-    AND EXISTS (SELECT 1 FROM MSTeamsMemberResponses r
+    AND EXISTS (SELECT 1 FROM dbo.vw_LegacyMemberResponse r
                 WHERE r.inc_id = inc.id AND ${PENDING_MEMBER_SQL})
-    AND NOT EXISTS (SELECT 1 FROM MSTeamsMemberResponses r
+    AND NOT EXISTS (SELECT 1 FROM dbo.vw_LegacyMemberResponse r
                     WHERE r.inc_id = inc.id
                       AND r.LastReminderSentAT > DATEADD(minute, -10, GETDATE()))
   ORDER BY inc.id DESC;`;
@@ -55,9 +55,9 @@ const CANDIDATES_SQL = `
 const PENDING_MEMBERS_SQL = `
   SELECT r.user_id AS id, r.user_name AS name, u.conversationId,
          u.user_aadobject_id AS userAadObjId, u.LANGUAGE_ID
-  FROM MSTeamsMemberResponses r
+  FROM dbo.vw_LegacyMemberResponse r
   OUTER APPLY (SELECT TOP 1 tu.conversationId, tu.user_aadobject_id, tu.LANGUAGE_ID
-               FROM MSTeamsTeamsUsers tu
+               FROM dbo.vw_LegacyTeamsUser tu
                WHERE tu.user_id = r.user_id AND tu.team_id = @teamId) u
   WHERE r.inc_id = @incId AND ${PENDING_MEMBER_SQL};`;
 

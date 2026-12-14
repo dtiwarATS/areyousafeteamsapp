@@ -1,6 +1,29 @@
 const { getActivePoolPromise } = require("./dbContext");
 const db = require("../db");
 const Company = require("../models/Company");
+const repos = require("./repos");
+const { tenantRepo, tenantUserRepo, teamRepo, accessRepo } = repos;
+const { sql, q, one, json } = require("./repos/sql");
+
+const nv = (v) => ({ type: sql.NVarChar(256), value: v == null || v === "" ? null : String(v) });
+const nvMax = (v) => ({ type: sql.NVarChar(sql.MAX), value: v == null ? null : String(v) });
+const normTeamId = (t) => (t && t !== "null" && t !== "NULL" && t !== "undefined" ? t : null);
+
+/** Tenant where the user is installer/admin (and, with teamId, the team's tenant). Null if none. */
+const adminTenantOf = async (aad, teamId) => {
+  const r = await one(
+    `SELECT TOP 1 a.TenantId FROM dbo.TenantAdmin a
+     JOIN dbo.TenantUser u ON u.TenantUserId = a.TenantUserId
+     JOIN dbo.Tenant t ON t.TenantId = a.TenantId
+     WHERE u.AadObjectId = @aad AND t.Status <> 'Uninstalled'
+       AND (@teamId IS NULL OR a.TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId))
+     ORDER BY CASE a.Role WHEN 'Owner' THEN 0 ELSE 1 END`,
+    { aad: nv(aad), teamId: nv(normTeamId(teamId)) },
+    "dbOperations.adminTenantOf",
+  );
+  return r?.TenantId || null;
+};
+
 const { processSafetyBotError } = require("../models/processError");
 const { sendProactiveMessaageToUser } = require("../api/apiMethods");
 
@@ -55,79 +78,26 @@ const parseCompanyData = (result) => {
 
 const isAdminUser = async (userObjId, teamid) => {
   try {
-    selectQuery = "";
-    let adminUserLogin = false;
-    selectQuery = `SELECT * FROM MSTeamsInstallationDetails where user_obj_id = '${userObjId}' and uninstallation_date is null`; //If bot is added using 'Add Me', team Id is always blank. Hence removed 'team-id' from where condition
-    // if teamid is provided, add condition
-    if (teamid && teamid != null && teamid != "null" && teamid != "NULL") {
-      selectQuery += ` AND team_id = '${teamid}'`;
-    }
-
-    let res = await db.getDataFromDB(selectQuery, userObjId);
-    // check if the user is super user or not
-    if (!res || res.length == 0) {
-      let superUserQuery = `SELECT * FROM [dbo].[MSTeamsInstallationDetails] 
-                            WHERE super_users LIKE '%${userObjId}%' 
-                            AND uninstallation_date IS NULL`;
-
-      if (teamid && teamid != null && teamid != "null" && teamid != "NULL") {
-        superUserQuery += ` AND team_id = '${teamid}'`;
-      }
-
-      res = await db.getDataFromDB(superUserQuery, userObjId);
-    }
-
-    // check if the user is super user or not
-    // (getDataFromDB returns undefined on a DB error, e.g. pool timeout → treat as no rows)
-    if (!res || res.length == 0) {
-      adminUserLogin = false;
-    } else {
-      adminUserLogin = true;
-    }
-    return Promise.resolve(adminUserLogin);
+    return !!(await adminTenantOf(userObjId, teamid));
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      "",
-      "",
-      userObjId,
-      "error in isAdminUser userObjId=" + userObjId,
-    );
+    processSafetyBotError(err, "", "", userObjId, "error in isAdminUser userObjId=" + userObjId);
   }
 };
 
 const isWhoCanCreateIncident = async (userObjId, teamid) => {
   try {
-    selectQuery = "";
-    let isWhoCanCreateIncident = false;
-
-    let superUserQuery = `SELECT * FROM [dbo].[MSTeamsInstallationDetails] 
-                            WHERE WHO_CAN_CREATE_INCIDENT LIKE '%${userObjId}%' 
-                            AND uninstallation_date IS NULL`;
-
-    if (teamid && teamid != null && teamid != "null" && teamid != "NULL") {
-      superUserQuery += ` AND team_id = '${teamid}'`;
-    }
-
-    res = await db.getDataFromDB(superUserQuery, userObjId);
-
-    // check if the user is super user or not
-    if (!res || res.length == 0) {
-      isWhoCanCreateIncident = false;
-    } else {
-      isWhoCanCreateIncident = true;
-    }
-    return Promise.resolve(isWhoCanCreateIncident);
+    const r = await one(
+      `SELECT TOP 1 1 AS ok FROM dbo.TenantSetting s JOIN dbo.Tenant t ON t.TenantId = s.TenantId
+       WHERE s.WhoCanCreateIncident LIKE '%' + @aad + '%' AND t.Status <> 'Uninstalled'
+         AND (@teamId IS NULL OR s.TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId))`,
+      { aad: nv(userObjId), teamId: nv(normTeamId(teamid)) },
+      "dbOperations.isWhoCanCreateIncident",
+    );
+    return !!r;
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      "",
-      "",
-      userObjId,
-      "error in isWhoCanCreateIncident userObjId=" + userObjId,
-    );
+    processSafetyBotError(err, "", "", userObjId, "error in isWhoCanCreateIncident userObjId=" + userObjId);
   }
 };
 const verifyAdminUserForDashboardTab = async (userObjId, teamid = "") => {
@@ -156,64 +126,34 @@ const verifyAdminUserForDashboardTab = async (userObjId, teamid = "") => {
 
 const getInstallationData = async () => {
   try {
-    selectQuery = `with distinct_email as( SELECT email, MIN(id) ID
-    FROM  MSTeamsInstallationDetails where email not like '%@M365x%' and  user_name!= 'MOD Administrator' and uninstallation_date is null
-    GROUP BY email  )
-    
-    select t.user_id 'id',t.user_name 'name',t.user_obj_id 'objectId',t.user_name 'givenName',t.email 'email',t.email 'userPrincipalName',t.user_tenant_id 'tenantId','user' 'userRole',t.user_obj_id 'aadObjectId' from distinct_email de left join  MSTeamsInstallationDetails t on t.id=de.id`; //If bot is added using 'Add Me', team Id is always blank. Hence removed 'team-id' from where condition
-
-    let res = await db.getDataFromDB(selectQuery);
-
-    return res;
+    return await q(
+      `SELECT u.BotUserId AS id, u.DisplayName AS name, u.AadObjectId AS objectId, u.DisplayName AS givenName,
+              u.Email AS email, u.Email AS userPrincipalName, u.TenantId AS tenantId, 'user' AS userRole,
+              u.AadObjectId AS aadObjectId
+       FROM dbo.Tenant t JOIN dbo.TenantUser u ON u.TenantId = t.TenantId AND u.AadObjectId = t.InstalledByAadObjectId
+       WHERE t.Status <> 'Uninstalled' AND ISNULL(u.Email, '') NOT LIKE '%@M365x%' AND ISNULL(u.DisplayName, '') <> 'MOD Administrator'`,
+      {},
+      "dbOperations.getInstallationData",
+    );
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      "",
-      "",
-      userObjId,
-      "error in getInstallationData",
-    );
+    processSafetyBotError(err, "", "", "", "error in getInstallationData");
   }
 };
 
-const getCompaniesDataBySuperUserId = async (
-  superUserId,
-  filterByTeamId = false,
-) => {
+const getCompaniesDataBySuperUserId = async (superUserId, filterByTeamId = false) => {
   try {
-    selectQuery = "";
-    let companyData = {};
-    const filter = filterByTeamId
-      ? ` and team_id is not null and team_id <> '' `
-      : " ";
-    selectQuery = `select * from [dbo].[MSTeamsInstallationDetails] where super_users like '%${superUserId}%'  ${filter} and uninstallation_date is null`;
-
-    let res = await db.getDataFromDB(selectQuery, superUserId);
-    companyData = await parseCompanyData(res);
-    return Promise.resolve(companyData);
+    const tenantId = await adminTenantOf(superUserId, null);
+    const row = tenantId ? await tenantRepo.getCompany(tenantId) : null;
+    if (!row || (filterByTeamId && !row.team_id)) return {};
+    return parseCompanyData([row]);
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      "",
-      "",
-      "",
-      "error in getCompaniesDataBySuperUserId superUserId=" + superUserId,
-    );
+    processSafetyBotError(err, "", "", "", "error in getCompaniesDataBySuperUserId superUserId=" + superUserId);
   }
 };
 
-const getCheckUserLicenseQuery = (userAadObjId, teamId = null) => {
-  let selTeamIdWhere = "";
-  if (teamId != null) {
-    selTeamIdWhere = ` and usr.team_id='${teamId}'`;
-  }
-  return `select top 1 usr.*, inst.user_id adminUsrId, inst.user_name adminUsrName, inst.team_name teamName, inst.user_obj_id adminAadObjId from 
-          msteamsteamsusers usr
-          left join MSTeamsInstallationDetails inst on usr.team_id = inst.team_id
-          where usr.user_aadobject_id = '${userAadObjId}' ${selTeamIdWhere} and  inst.uninstallation_date is null`;
-};
+
 
 const getUserLicenseDetails = async (userAadObjId, teamId = null) => {
   let hasLicense = false,
@@ -226,32 +166,38 @@ const getUserLicenseDetails = async (userAadObjId, teamId = null) => {
     teamName = null,
     adminAadObjId = null;
   try {
-    const checkUserLicenseQuery = getCheckUserLicenseQuery(
-      userAadObjId,
-      teamId,
+    teamId = normTeamId(teamId);
+    const r = await one(
+      `SELECT TOP 1 u.HasLicense AS hasLicense, sub.IsTrialExpired AS isTrialExpired,
+              sub.PreviousSubscriptionType AS previousSubscriptionType, u.DisplayName AS user_name, u.BotUserId AS user_id,
+              inst.BotUserId AS adminUsrId, inst.DisplayName AS adminUsrName, inst.AadObjectId AS adminAadObjId,
+              COALESCE(tm.Name, t.DisplayName) AS teamName
+       FROM dbo.TenantUser u
+       JOIN dbo.Tenant t ON t.TenantId = u.TenantId AND t.Status <> 'Uninstalled'
+       LEFT JOIN dbo.TenantSubscription sub ON sub.TenantId = t.TenantId AND sub.IsCurrent = 1
+       LEFT JOIN dbo.TenantUser inst ON inst.TenantId = t.TenantId AND inst.AadObjectId = t.InstalledByAadObjectId
+       OUTER APPLY (SELECT TOP 1 x.Name FROM dbo.Team x WHERE x.TenantId = t.TenantId
+                      AND (x.TeamId = @teamId OR (@teamId IS NULL AND x.IsBotInstalled = 1))
+                    ORDER BY CASE WHEN x.TeamId = @teamId THEN 0 ELSE 1 END, x.InstalledOn) tm
+       WHERE u.AadObjectId = @aad AND u.IsActive = 1
+         AND (@teamId IS NULL OR EXISTS (SELECT 1 FROM dbo.TeamMember m WHERE m.TeamId = @teamId AND m.TenantUserId = u.TenantUserId))
+       ORDER BY u.UpdatedOn DESC`,
+      { aad: nv(userAadObjId), teamId: nv(teamId) },
+      "dbOperations.getUserLicenseDetails",
     );
-    const res = await db.getDataFromDB(checkUserLicenseQuery, userAadObjId);
-    if (res != null && res.length > 0) {
-      hasLicense =
-        res[0]["hasLicense"] != null && res[0]["hasLicense"] === true;
-      isTrialExpired =
-        res[0]["isTrialExpired"] != null && res[0]["isTrialExpired"] === true;
-      previousSubscriptionType = res[0]["previousSubscriptionType"];
-      userName = res[0]["user_name"];
-      userId = res[0]["user_id"];
-      ({ adminUsrId, adminUsrName, teamName, adminAadObjId } = res[0]);
+    if (r) {
+      hasLicense = r.hasLicense === true;
+      isTrialExpired = r.isTrialExpired === true;
+      previousSubscriptionType = r.previousSubscriptionType;
+      userName = r.user_name;
+      userId = r.user_id;
+      ({ adminUsrId, adminUsrName, teamName, adminAadObjId } = r);
     }
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      userName,
-      userAadObjId,
-      "error in getUserLicenseDetails",
-    );
+    processSafetyBotError(err, teamId, userName, userAadObjId, "error in getUserLicenseDetails");
   }
-  return Promise.resolve({
+  return {
     hasLicense,
     isTrialExpired,
     previousSubscriptionType,
@@ -262,95 +208,61 @@ const getUserLicenseDetails = async (userAadObjId, teamId = null) => {
     adminUsrName,
     teamName,
     adminAadObjId,
-  });
+  };
 };
 
-const getCompaniesData = async (
-  userObjId,
-  teamId = null,
-  filterByTeamID = false,
-) => {
+const getCompaniesData = async (userObjId, teamId = null, filterByTeamID = false) => {
   try {
-    selectQuery = "";
-    let companyData = {};
-    const sqlmemberCountCol =
-      "(select count(*) from MSTeamsTeamsUsers usr  where usr.team_id = inst.team_id) membersCount";
-    if (teamId) {
-      if (filterByTeamID) {
-        selectQuery = `SELECT *, ${sqlmemberCountCol}  FROM MSTeamsInstallationDetails inst where user_tenant_id = '${teamId}' and uninstallation_date is null`;
-      } else {
-        selectQuery = `SELECT *, ${sqlmemberCountCol} FROM MSTeamsInstallationDetails inst where user_obj_id = '${userObjId}' and team_id = '${teamId}' and uninstallation_date is null`;
-      }
-    } else {
-      selectQuery = `SELECT *, ${sqlmemberCountCol} FROM MSTeamsInstallationDetails inst where user_obj_id = '${userObjId}' and uninstallation_date is null`;
-    }
-    let res = await db.getDataFromDB(selectQuery, userObjId);
-
-    // check if the user is super user or not
-    if (res == null || res.length == 0) {
-      res = await db.getDataFromDB(
-        `SELECT *, ${sqlmemberCountCol} FROM MSTeamsInstallationDetails inst where super_users like '%${userObjId}%' and uninstallation_date is null`,
-        userObjId,
-      );
-    }
-    companyData = await parseCompanyData(res);
-    return Promise.resolve(companyData);
+    // filterByTeamID: legacy callers pass the TENANT id in "teamId" here.
+    if (teamId && filterByTeamID) return parseCompanyData([await tenantRepo.getCompany(teamId)].filter(Boolean));
+    teamId = normTeamId(teamId);
+    // installer or admin of the team's tenant, else admin of any tenant (legacy super_users fallback)
+    const tenantId = (await adminTenantOf(userObjId, teamId)) || (teamId ? await adminTenantOf(userObjId, null) : null);
+    if (!tenantId) return {};
+    return parseCompanyData([await tenantRepo.getCompany(tenantId, teamId)].filter(Boolean));
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userObjId,
-      "error in getCompaniesData",
-    );
+    processSafetyBotError(err, teamId, "", userObjId, "error in getCompaniesData");
   }
 };
 
 const getCompanyDataByTeamId = async (teamId, userAadObjId) => {
   let companyData = null;
   try {
-    const selectQuery = `SELECT top 1 ind.*, sd.SubscriptionType FROM MSTeamsInstallationDetails ind
-left join MSTeamsSubscriptionDetails sd on sd.id = ind.SubscriptionDetailsId where team_id = '${teamId}'`;
-    let res = await db.getDataFromDB(selectQuery, userAadObjId);
-    companyData = await parseCompanyData(res);
+    companyData = parseCompanyData([await tenantRepo.getCompanyByTeam(teamId)].filter(Boolean));
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userAadObjId,
-      "error in getCompanyDataByTeamId",
-    );
+    processSafetyBotError(err, teamId, "", userAadObjId, "error in getCompanyDataByTeamId");
   }
-  return Promise.resolve(companyData);
+  return companyData;
 };
 
 const getFilesByIncId = async (IncId, userAadObjId) => {
   let filesData = null;
   try {
-    const selectQuery = `SELECT * FROM filesdata where inc_id = '${IncId}'`;
-    let res = await db.getDataFromDB(selectQuery, userAadObjId);
-    filesData = res;
+    filesData = await q(
+      `SELECT IncidentAttachmentId AS ID, IncidentId AS inc_id, FileName AS File_name, FileSize AS File_size, Blob,
+              CreatedOn AS LastUpdatedDateTime
+       FROM dbo.IncidentAttachment WHERE IncidentId = @incId`,
+      { incId: { type: sql.Int, value: Number(IncId) } },
+      "dbOperations.getFilesByIncId",
+    );
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      "",
-      "",
-      userAadObjId,
-      "error in getCompanyDataByTeamId IncId=" + IncId,
-    );
+    processSafetyBotError(err, "", "", userAadObjId, "error in getFilesByIncId IncId=" + IncId);
   }
-  return Promise.resolve(filesData);
+  return filesData;
 };
 
 const removeTeamMember = async (teamId, userId) => {
   try {
-    pool = await getActivePoolPromise();
-    const sqlRemoveMember = `DELETE FROM MSTeamsTeamsUsers WHERE TEAM_ID = '${teamId}' AND USER_ID = '${userId}'`;
-    await pool.request().query(sqlRemoveMember);
+    // userId = Teams bot user id (29:...). The user stays in the tenant; only the team link goes.
+    await q(
+      `DELETE m FROM dbo.TeamMember m JOIN dbo.TenantUser u ON u.TenantUserId = m.TenantUserId
+       WHERE m.TeamId = @teamId AND u.BotUserId = @bot`,
+      { teamId: nv(teamId), bot: nv(userId) },
+      "dbOperations.removeTeamMember",
+    );
   } catch (err) {
     console.log(err);
     processSafetyBotError(err, teamId, "", userId, "error in removeTeamMember");
@@ -359,167 +271,40 @@ const removeTeamMember = async (teamId, userId) => {
 
 const removeAllTeamMember = async (teamId) => {
   try {
-    pool = await getActivePoolPromise();
-    const sqlRemoveMember = `DELETE FROM MSTeamsTeamsUsers WHERE TEAM_ID = '${teamId}'`;
-    await pool.request().query(sqlRemoveMember);
+    await q("DELETE FROM dbo.TeamMember WHERE TeamId = @teamId", { teamId: nv(teamId) }, "dbOperations.removeAllTeamMember");
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      null,
-      "error in removeAllTeamMember",
-    );
+    processSafetyBotError(err, teamId, "", null, "error in removeAllTeamMember");
   }
 };
 
-const teamMemberInsertQuery = (teamId, m) => {
-  const aadObjectId = m.aadObjectId ?? m.objectId;
-  const userName = (m.name || "").replace(/'/g, "''");
-  const email = (m.email || "").replace(/'/g, "''");
-  return `
-    MERGE INTO MSTeamsTeamsUsers WITH (HOLDLOCK) AS target
-    USING (VALUES (
-      '${teamId}',
-      '${aadObjectId}',
-      '${m.id}',
-      N'${userName}',
-      '${m.tenantId}',
-      '${m.userRole}',
-      '${email}'
-    )) AS source (team_id, user_aadobject_id, user_id, user_name, tenantid, userRole, email)
-    ON target.team_id = source.team_id
-       AND target.user_aadobject_id = source.user_aadobject_id
-    WHEN MATCHED THEN
-      UPDATE SET
-        user_id = source.user_id,
-        user_name = source.user_name,
-        tenantid = source.tenantid,
-        userRole = source.userRole,
-        email = source.email
-    WHEN NOT MATCHED THEN
-      INSERT ([team_id], [user_aadobject_id], [user_id], [user_name], [tenantid], [userRole], [hasLicense], [email])
-      VALUES (source.team_id, source.user_aadobject_id, source.user_id, source.user_name, source.tenantid, source.userRole, 1, source.email);
-  `;
-};
 
-const addTeamMember = async (
-  teamId,
-  teamMembers,
-  updateLicense = false,
-  removeOldUsers = false,
-) => {
+
+const addTeamMember = async (teamId, teamMembers, updateLicense = false, removeOldUsers = false) => {
+  // updateLicense is kept for signature parity: seats are always rebalanced (first come, up to UserLimit).
   let isUserInfoSaved = false;
-  let sqlInserUsers = "";
   try {
-    pool = await getActivePoolPromise();
-    const userList = [];
-
-    if (updateLicense) {
-      teamMembers.forEach((m, index) => {
-        sqlInserUsers += teamMemberInsertQuery(teamId, m);
-
-        sqlInserUsers += ` Declare @userLimit${index} int, @licensedUsed${index} int
-        select top 1 @userLimit${index} = UserLimit, @licensedUsed${index}= (select count(distinct user_aadobject_id) from MSTeamsTeamsUsers 
-        where tenantid = '${m.tenantId}' and hasLicense = 1)  from MSTeamsInstallationDetails A
-        left join MSTeamsSubscriptionDetails B on A.SubscriptionDetailsId = B.id
-        where team_id = '${teamId}'
-        
-        Declare @hasLicense bit = (select case when @userLimit${index} > 0 AND @licensedUsed${index} > 0 AND @licensedUsed${index} < @userLimit${index} then 1 else null end)
-        if (@hasLicense = 1)
-        begin
-              update MSTeamsTeamsUsers set hasLicense = 1 where user_aadobject_id = '${m.aadObjectId}'
-        end 
-        ELSE IF (@hasLicense IS NULL)
-BEGIN
-    UPDATE MSTeamsTeamsUsers 
-    SET hasLicense = 0 
-    WHERE user_aadobject_id = '${m.aadObjectId}';
-END`;
-      });
-    } else {
-      teamMembers.map((m) => {
-        if (removeOldUsers) {
-          userList.push(m.aadObjectId);
-        }
-        sqlInserUsers += teamMemberInsertQuery(teamId, m);
-      });
+    const tenantId = teamMembers?.find((m) => m?.tenantId)?.tenantId || (await tenantRepo.getTenantIdByTeam(teamId));
+    if (!tenantId) return false;
+    const saved = await tenantUserRepo.upsertMembers(tenantId, teamMembers, { source: "TeamRoster" });
+    if (teamId && (await teamRepo.getTeam(teamId))) {
+      await teamRepo.linkMembers(teamId, saved.map((s) => s.TenantUserId), { replace: !!removeOldUsers });
     }
-
-    if (userList.length > 0 && removeOldUsers) {
-      let delSql = "";
-      try {
-        delSql = `delete from MSTeamsTeamsUsers where team_id = '${teamId}' and user_aadobject_id not in ('${userList.join(
-          "','",
-        )}')`;
-        await pool.request().query(delSql);
-      } catch (err) {
-        console.log(err);
-        processSafetyBotError(
-          err,
-          teamId,
-          "",
-          "",
-          "error in addTeamMember delSql=" + delSql,
-        );
-      }
-    }
-
-    if (sqlInserUsers != "") {
-      //console.log(sqlInserUsers);
-      await pool.request().query(sqlInserUsers);
-      let users = await db.getDataFromDB(
-        `SELECT * FROM MSTeamsTeamsUsers WHERE team_id = '${teamId}'`,
-      );
-      isUserInfoSaved = { users, isUserInfoSaved: true };
-    }
+    await accessRepo.rebalanceSeats(tenantId);
+    const users = teamId ? await tenantUserRepo.list(tenantId, { teamIds: [teamId] }) : [];
+    isUserInfoSaved = { users: users.map((u) => ({ ...u, team_id: teamId })), isUserInfoSaved: true };
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      "",
-      "error in addTeamMember" + sqlInserUsers,
-    );
+    processSafetyBotError(err, teamId, "", "", "error in addTeamMember");
   }
   return isUserInfoSaved;
 };
 
 const updateUserLicenseStatus = async (teamId, tenantId, userObjId) => {
-  let sqlUpdateLicenseStatus = "";
   try {
-    sqlUpdateLicenseStatus = `update MSTeamsTeamsUsers set hasLicense = 1 where user_aadobject_id in (
-      select user_aadobject_id from (
-        select top 10 user_aadobject_id from MSTeamsTeamsUsers where user_aadobject_id not in (
-          select user_aadobject_id 
-          from MSTeamsTeamsUsers 
-          where hasLicense = 1 and tenantid = '${tenantId}'
-        ) and tenantid = '${tenantId}' and team_id = '${teamId}' order by (case when user_aadobject_id = '${userObjId}' 
-        then 0 else 1 end), [user_name]
-      ) t      
-      UNION ALL
-      select user_aadobject_id 
-          from MSTeamsTeamsUsers 
-          where hasLicense = 1 and tenantid = '${tenantId}'
-      )
-      and tenantid = '${tenantId}';
-
-      IF EXISTS (SELECT * FROM MSTeamsInstallationDetails WHERE user_obj_id = '${userObjId}' AND team_id = '${teamId}' and SubscriptionDetailsId is null)
-      BEGIN
-        update MSTeamsSubscriptionDetails set UserLimit = (UserLimit + 10) where UserLimit is not null AND TenantId = '${tenantId}';
-      END      
-      `;
-    await pool.request().query(sqlUpdateLicenseStatus);
+    await accessRepo.rebalanceSeats(tenantId);
   } catch (err) {
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userObjId,
-      "error in updateUserLicenseStatus" + sqlUpdateLicenseStatus,
-    );
+    processSafetyBotError(err, teamId, "", userObjId, "error in updateUserLicenseStatus");
   }
 };
 
@@ -527,11 +312,7 @@ const sendSetupMessageToAllMembers = async (members, companyDataObj) => {
   let tenantId = companyDataObj?.userTenantId;
   if (!tenantId && companyDataObj?.teamId) {
     try {
-      const res = await db.getDataFromDB(
-        `select top 1 user_tenant_id from MSTeamsInstallationDetails where team_id = '${companyDataObj.teamId}' and user_tenant_id is not null`,
-        companyDataObj?.userObjId || "",
-      );
-      tenantId = res?.[0]?.user_tenant_id;
+      tenantId = await tenantRepo.getTenantIdByTeam(companyDataObj.teamId);
     } catch (_) {}
   }
   if (!tenantId) {
@@ -607,216 +388,76 @@ const sendSetupMessageToAllMembers = async (members, companyDataObj) => {
 
 const updateTeamUserSetup = async (userId) => {
   try {
-    let sqlQry = `UPDATE MSTeamsTeamsUsers SET SETUPCOMPLETED = 1 WHERE user_aadobject_id = '${userId}'`;
-    res = await db.updateDataIntoDB(sqlQry, userId);
+    await q(
+      "UPDATE dbo.TenantUser SET SetupCompleted = 1, UpdatedOn = SYSUTCDATETIME() WHERE AadObjectId = @aad",
+      { aad: nv(userId) },
+      "dbOperations.updateTeamUserSetup",
+    );
   } catch (err) {
     processSafetyBotError(err, "", "", userId, "error in updateTeamUserSetup");
   }
 };
 
-const addTypeOneSubscriptionDetails = async (
-  tenantId,
-  userEmailId,
-  userAadObjId,
-  teamId,
-) => {
-  let sqlSubscriptionDetails = "";
+// The Free subscription (type 1, 10 users) is created once per tenant by tenantRepo.ensureTenant.
+const addTypeOneSubscriptionDetails = async () => {};
+
+// Rosters are saved during install now; nothing to flag. Kept for callers.
+const updateIsUserInfoSaved = async () => {};
+
+const insertCompanyData = async (companyDataObj, allMembersInfo, conversationType) => {
+  const teamId = companyDataObj.teamId == null || companyDataObj.teamId == "" ? "" : companyDataObj.teamId;
+  const tenantId = companyDataObj.userTenantId;
   try {
-    sqlSubscriptionDetails = `If Not Exists (select ID from MSTeamsSubscriptionDetails where TenantId = '${tenantId}')
-    Begin
-      Declare @pkId integer;
+    const installer = {
+      aadObjectId: companyDataObj.userObjId,
+      id: companyDataObj.userId,
+      name: companyDataObj.userName,
+      email: companyDataObj.email,
+    };
+    const isTeam = conversationType !== "personal" && !!teamId;
+    await tenantRepo.ensureTenant({
+      tenantId,
+      serviceUrl: companyDataObj.serviceUrl,
+      source: isTeam ? "Team" : "Personal",
+      installer,
+    });
+    const roster = isTeam && Array.isArray(allMembersInfo) ? allMembersInfo : [];
+    const hasInstaller = roster.some((m) => (m.aadObjectId ?? m.objectId) === installer.aadObjectId);
+    const saved = await tenantUserRepo.upsertMembers(tenantId, hasInstaller ? roster : [...roster, installer], {
+      source: isTeam ? "TeamRoster" : "Personal",
+      personalInstall: !isTeam,
+    });
+    const installerRow = saved.find((s) => s.AadObjectId === installer.aadObjectId);
+    if (installerRow) await accessRepo.addOwner(tenantId, installerRow.TenantUserId, installer.aadObjectId);
 
-      INSERT INTO MSTeamsSubscriptionDetails([Timestamp], [SubscriptionDate], [SubscriptionType], [TenantId], [UserEmailId], [UserAadObjId], [UserLimit], [isProcessed], [InitDate])
-      VALUES(getDate(), CONVERT(VARCHAR(10), getDate(), 101), 1, '${tenantId}', '${userEmailId}', '${userAadObjId}', 10, 1, getDate());
-
-      set @pkId = (SELECT SCOPE_IDENTITY());
-
-      UPDATE MSTeamsInstallationDetails SET SubscriptionDetailsId = @pkId where team_id = '${teamId}';
-    END
-    ELSE
-    BEGIN
-      UPDATE MSTeamsInstallationDetails SET SubscriptionDetailsId = (select top 1 ID from MSTeamsSubscriptionDetails where TenantId = '${tenantId}' order by ID) 
-      where team_id = '${teamId}';
-    END`;
-    await pool.request().query(sqlSubscriptionDetails);
-  } catch (err) {
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userAadObjId,
-      "error in addTypeOneSubscriptionDetails" + sqlSubscriptionDetails,
-    );
-  }
-};
-
-const updateIsUserInfoSaved = async (
-  id,
-  teamId = null,
-  tenantId = null,
-  updateUserLincenseForExistingMembers = false,
-) => {
-  let sqlUpdateUserInfo = "";
-  try {
-    pool = await getActivePoolPromise();
-    sqlUpdateUserInfo = `update MSTeamsInstallationDetails set isUserInfoSaved = 1 where id in (${id});`;
-    if (
-      updateUserLincenseForExistingMembers &&
-      teamId != null &&
-      tenantId != null
-    ) {
-      sqlUpdateUserInfo += ` IF EXISTS(
-        select SubscriptionDetailsId from MSTeamsInstallationDetails A 
-        left join MSTeamsSubscriptionDetails B on A.SubscriptionDetailsId = b.ID
-        where A.id = 618 and A.SubscriptionDetailsId is not null and B.isLicenseAssignedForExistingUser = 1)
-        BEGIN
-          update MSTeamsTeamsUsers set hasLicense = 1 where user_aadobject_id in (
-            select user_aadobject_id from MSTeamsTeamsUsers where team_id = '${teamId}'
-          ) and tenantid = '${tenantId}'
-        END `;
+    if (isTeam) {
+      await teamRepo.upsertInstalled({
+        teamId,
+        tenantId,
+        name: companyDataObj.teamName,
+        channelId: companyDataObj.channelId,
+        channelName: companyDataObj.channelName,
+        serviceUrl: companyDataObj.serviceUrl,
+        installedByAad: installer.aadObjectId,
+      });
+      await teamRepo.linkMembers(
+        teamId,
+        saved.filter((s) => s.AadObjectId !== installer.aadObjectId || hasInstaller).map((s) => s.TenantUserId),
+        { replace: true },
+      );
     }
-    await pool.request().query(sqlUpdateUserInfo);
-  } catch (err) {
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      "",
-      "error in updateIsUserInfoSaved" + sqlUpdateUserInfo,
-    );
-  }
-};
-const InsertSOSContacts = async (teamId = null, userObjId = null) => {
-  let sqlUpdateUserInfo = "";
-  try {
-    pool = await getActivePoolPromise();
-    sqlUpdateUserInfo = `Insert into MSTeamsSOSResponder (TEAM_ID,COUNTRY,CITY, RESPONDER) VALUES ('${teamId}','All','All', '["${userObjId}"]')`;
+    await accessRepo.rebalanceSeats(tenantId);
 
-    await pool.request().query(sqlUpdateUserInfo);
-  } catch (err) {
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      "",
-      "error in InsertSOSContacts" + sqlUpdateUserInfo,
-    );
-  }
-};
-const insertCompanyData = async (
-  companyDataObj,
-  allMembersInfo,
-  conversationType,
-) => {
-  const teamId =
-    companyDataObj.teamId == null || companyDataObj.teamId == ""
-      ? ""
-      : companyDataObj.teamId;
-  try {
-    let values = Object.keys(companyDataObj).map((key) => companyDataObj[key]);
-
-    let res = null;
-
-    const insertSql = db.getInsertSql("MSTeamsInstallationDetails", values);
-
-    const sqlAddCompanyData = `IF('personal' = '${conversationType}')
-    BEGIN
-      IF EXISTS(SELECT * FROM MSTeamsInstallationDetails where user_obj_id = '${
-        companyDataObj.userObjId
-      }')
-      BEGIN        
-        SELECT * FROM MSTeamsInstallationDetails where user_obj_id = '${
-          companyDataObj.userObjId
-        }';
-      END
-      ELSE
-      BEGIN
-          ${insertSql};
-          SELECT * FROM MSTeamsInstallationDetails WHERE id = SCOPE_IDENTITY();
-      END
-    END
-    ELSE
-    BEGIN
-        IF EXISTS(SELECT * FROM MSTeamsInstallationDetails where user_obj_id = '${
-          companyDataObj.userObjId
-        }' and (TEAM_ID is null OR TEAM_ID = ''))
-        BEGIN
-          UPDATE MSTeamsInstallationDetails SET uninstallation_date = null, uninstallation_user_aadObjid = null, team_id = '${teamId}',
-          team_name = N'${companyDataObj.teamName.replace(
-            /'/g,
-            "''",
-          )}' WHERE user_id = '${
-            companyDataObj.userId
-          }' and (TEAM_ID is null OR TEAM_ID = '');
-
-          SELECT top 1 * FROM MSTeamsInstallationDetails where user_obj_id = '${
-            companyDataObj.userObjId
-          }';
-        END
-        ELSE IF EXISTS(SELECT * FROM MSTeamsInstallationDetails where user_obj_id = '${
-          companyDataObj.userObjId
-        }' and team_id = '${teamId}')
-        BEGIN
-          UPDATE MSTeamsInstallationDetails SET uninstallation_date = null, uninstallation_user_aadObjid = null, 
-          channelId = '${companyDataObj.channelId}', channelName = '${
-            companyDataObj.channelName
-          }'
-          WHERE team_id = '${teamId}' and user_obj_id = '${
-            companyDataObj.userObjId
-          }';
-          SELECT top 1 * FROM MSTeamsInstallationDetails where user_obj_id = '${
-            companyDataObj.userObjId
-          }' and team_id = '${teamId}';
-        END
-        ELSE
-        BEGIN
-              ${insertSql};
-              SELECT * FROM MSTeamsInstallationDetails WHERE id = SCOPE_IDENTITY();
-        END
-    END`;
-    res = await db.getDataFromDB(sqlAddCompanyData, companyDataObj.userObjId);
-    // await InsertSOSContacts(teamId, companyDataObj.userObjId);
-
-    if (res != null && res.length > 0 && teamId != null && teamId != "") {
-      const data = await addTeamMember(teamId, allMembersInfo, false, true);
-      const installationId = res[0].id;
-      if (data.isUserInfoSaved && Number(installationId) > 0) {
-        await updateIsUserInfoSaved(installationId);
-        await updateUserLicenseStatus(
-          teamId,
-          companyDataObj.userTenantId,
-          companyDataObj.userObjId,
-        );
-        await addTypeOneSubscriptionDetails(
-          companyDataObj.userTenantId,
-          companyDataObj.email,
-          companyDataObj.userObjId,
-          teamId,
-        );
-
-        if (data.users && data.users.length > 0) {
-          allMembersInfo = allMembersInfo.filter((info) => {
-            let user = data.users.find((user) => user.user_id === info.id);
-            return !user.SETUPCOMPLETED;
-          });
-        }
-
-        // Don't send the "Complete Setup" message to the installer.
-        if (companyDataObj?.userId) {
-          allMembersInfo = allMembersInfo.filter(
-            (member) => member?.id !== companyDataObj.userId,
-          );
-        }
-        await sendSetupMessageToAllMembers(allMembersInfo, companyDataObj);
-      }
+    if (isTeam && roster.length > 0) {
+      const done = new Set(
+        (await tenantUserRepo.list(tenantId, { teamIds: [teamId] })).filter((u) => u.SETUPCOMPLETED).map((u) => u.user_id),
+      );
+      const pending = roster.filter((m) => !done.has(m.id) && m?.id !== companyDataObj.userId);
+      await sendSetupMessageToAllMembers(pending, companyDataObj);
     }
 
-    if (res != null && res.length > 0) {
-      let companyData = new Company(res[0]);
-      return Promise.resolve(companyData);
-    } else {
-      return Promise.resolve(null);
-    }
+    const row = await tenantRepo.getCompany(tenantId, teamId || null);
+    return row ? parseCompanyData([row]) : null;
   } catch (err) {
     console.log(err);
     processSafetyBotError(
@@ -824,85 +465,35 @@ const insertCompanyData = async (
       teamId,
       "",
       companyDataObj.userObjId,
-      "error in insertCompanyData companyDataObj=" +
-        JSON.stringify(companyDataObj) +
-        " allMembersInfo=" +
-        JSON.stringify(allMembersInfo),
+      "error in insertCompanyData companyDataObj=" + JSON.stringify(companyDataObj),
     );
   }
 };
 
+/** Bot removed from a team: unlink the team; the tenant stays installed while other installs remain. */
 const deleteCompanyDataByuserAadObjId = async (userObjId, teamId) => {
   try {
-    if (userObjId != null) {
-      pool = await getActivePoolPromise();
-
-      const query = `
-        UPDATE dbo.MSTeamsInstallationDetails
-SET
-    SUPER_USERS = NULL,
-    UNINSTALLATION_DATE = CONVERT(VARCHAR(23), DATEADD(DAY, 30, GETUTCDATE()), 126) + 'Z',
-    UNINSTALLATION_USER_AADOBJID = @userObjId
-WHERE
-    
-    AND TEAM_ID = @teamId;
-      `;
-
-      await pool
-        .request()
-        //.input("userObjId", userObjId)
-        .input("teamId", teamId)
-        .query(query);
-    }
+    const tenantId = await teamRepo.markUninstalled(teamId, userObjId);
+    if (tenantId) await tenantRepo.refreshInstallStatus(tenantId, userObjId);
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      companyDataObj.userObjId,
-      "error in deleteCompanyDataByuserAadObjId ",
-    );
+    processSafetyBotError(err, teamId, "", userObjId, "error in deleteCompanyDataByuserAadObjId ");
   }
 };
 
+/**
+ * Team deleted. Legacy deleted the team's incidents, settings and SOS rules; these are tenant-level
+ * now and stay. Only the team is unlinked. The subscription is kept (Marketplace owns its lifecycle).
+ */
 const deleteCompanyData = async (teamId, userObjId) => {
   let isDelete = false;
   try {
-    pool = await getActivePoolPromise();
-    // let updateQuery = `delete from MSTeamsInstallationDetails where team_id = '${teamId}'`;
-    // await pool.request().query(updateQuery);
-
-    let deleteIncQuery = `DECLARE @tenantId NVARCHAR(200) = (SELECT TOP 1 user_tenant_id FROM MSTeamsInstallationDetails WHERE team_id = '${teamId}' AND user_tenant_id IS NOT NULL);
-    delete from MSTeamsInstallationDetails where team_id = '${teamId}';
-    delete from MSTeamsTeamsUsers where team_id='${teamId}';
-                          delete from MSTeamsIncidents where team_id = '${teamId}'; 
-                          delete from MSTeamsNAResponseSelectedTeams where teamId = '${teamId}';
-                          delete from [dbo].[SETTINGS] where team_id = '${teamId}';
-                          delete from [dbo].[UserActivityLogs] where TeamId = '${teamId}';
-                          delete from [dbo].[MSTeamsSOSResponder] where TEAM_ID = '${teamId}';
-                          IF @tenantId IS NOT NULL AND NOT EXISTS (
-    SELECT 1
-    FROM MSTeamsInstallationDetails
-    WHERE user_tenant_id = @tenantId
-)
-BEGIN
-    DELETE FROM MSTeamsSubscriptionDetails
-    WHERE TenantId = @tenantId;
-END
-                          `;
-    await pool.request().query(deleteIncQuery);
-
+    const tenantId = await teamRepo.markUninstalled(teamId, userObjId);
+    if (tenantId) await tenantRepo.refreshInstallStatus(tenantId, userObjId);
     isDelete = true;
   } catch (err) {
     console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userObjId,
-      "error in deleteCompanyData",
-    );
+    processSafetyBotError(err, teamId, "", userObjId, "error in deleteCompanyData");
   }
   return isDelete;
 };
@@ -910,24 +501,16 @@ END
 const updateSuperUserData = async (userId, teamId, selectedUserStr = "") => {
   let isUpdated = false;
   try {
-    pool = await getActivePoolPromise();
-    const updateQuery = `UPDATE MSTeamsInstallationDetails SET super_users = '${selectedUserStr}' WHERE (user_id = '${userId}' OR super_users like '%${userId}%') AND team_id = '${teamId}'`;
-
-    const result = await pool.request().query(updateQuery);
-    isUpdated = true;
-    // return Promise.resolve();
+    const tenantId = await tenantRepo.getTenantIdByTeam(teamId);
+    if (tenantId) {
+      await accessRepo.setAdmins(tenantId, selectedUserStr, userId);
+      isUpdated = true;
+    }
   } catch (err) {
     console.log(err);
-    isUpdated = false;
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userId,
-      "error in updateSuperUserData selectedUserStr=" + selectedUserStr,
-    );
+    processSafetyBotError(err, teamId, "", userId, "error in updateSuperUserData selectedUserStr=" + selectedUserStr);
   }
-  return Promise.resolve(isUpdated);
+  return isUpdated;
 };
 
 const updateSuperUserDataByUserAadObjId = async (
@@ -955,82 +538,69 @@ const updateSuperUserDataByUserAadObjId = async (
 ) => {
   let isUpdated = false;
   try {
-    pool = await getActivePoolPromise();
-    console.log(
-      "integrationPanelDraft in updateSuperUserDataByUserAadObjId: ",
-      integrationPanelDraft,
+    // legacy: the caller must be the installer or an admin of the team's tenant
+    const tenantId = await adminTenantOf(userId, teamId);
+    if (!tenantId) return false;
+    const num = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
+    await tenantRepo.updateSettings(
+      tenantId,
+      {
+        WHO_CAN_CREATE_INCIDENT: iscreateIncidentUser ?? null,
+        EnableSafetycheckForVisitors: EnableSafetycheckForVisitors ? 1 : 0,
+        SafetycheckForVisitorsQuestion1: SafetycheckForVisitorsQuestion1 ?? null,
+        SafetycheckForVisitorsQuestion2: SafetycheckForVisitorsQuestion2 ?? null,
+        SafetycheckForVisitorsQuestion3: SafetycheckForVisitorsQuestion3 ?? null,
+        EMERGENCY_CONTACTS: emergencyContactsStr ?? null,
+        IsReminderEnabledBeforeAcknowledgement: EnableSOSFollowUps ? 1 : 0,
+        MaxReminderCountBeforeAcknowledgement: num(SOSFollowUpCount),
+        ReminderIntervalMinutesBeforeAcknowledgement: num(SOSFollowUpInterval),
+        NotifyInitiatorIfNoResponseBeforeAcknowledgement: NotifyInitiatorIfNoResponse ? 1 : 0,
+        NotifyNoResponseBeforeAcknowledgementMessage: SOSInitiatorMessage ?? null,
+        IsReminderEnabledAfterAcknowledgement: enableSOSFollowUpsSection2 ? 1 : 0,
+        MaxReminderCountAfterAcknowledgement: num(SOSFollowUpCountSection2),
+        ReminderIntervalMinutesAfterAcknowledgement: num(SOSFollowUpIntervalSection2),
+        NotifyInitiatorAndResponderIfNoResponseAfterAcknowledgement: NotifyAllRespondersIfNoResponse ? 1 : 0,
+        NotifyNoResponseAfterAcknowledgementMessage: SOSAllRespondersMessage ?? null,
+        INTEGRATION_CONFIGURE: integrationPanelDraft ?? null,
+        SHOW_SOS_BUTTON: AllowUsersToSendSosRequest ? 1 : 0,
+      },
+      userId,
     );
-
-    // Team-scoped settings + tenant-scoped settings in two queries (was SELECT + 4 UPDATEs).
-    const updateQuery = `UPDATE MSTeamsInstallationDetails SET super_users = ${toSqlNVarChar(selectedUserStr)},WHO_CAN_CREATE_INCIDENT=${toSqlNVarChar(iscreateIncidentUser)},EnableSafetycheckForVisitors=${
-      EnableSafetycheckForVisitors ? 1 : 0
-    } ,SafetycheckForVisitorsQuestion1=${toSqlNVarChar(SafetycheckForVisitorsQuestion1)},SafetycheckForVisitorsQuestion2=${toSqlNVarChar(SafetycheckForVisitorsQuestion2)},SafetycheckForVisitorsQuestion3=${toSqlNVarChar(SafetycheckForVisitorsQuestion3)} 
-,EMERGENCY_CONTACTS=${toSqlNVarChar(emergencyContactsStr)}
-    WHERE (user_obj_id = '${userId}' OR super_users like '%${userId}%') AND team_id = '${teamId}';
-
-UPDATE MSTeamsInstallationDetails SET IsReminderEnabledBeforeAcknowledgement = ${EnableSOSFollowUps ? 1 : 0}, MaxReminderCountBeforeAcknowledgement = ${SOSFollowUpCount}, ReminderIntervalMinutesBeforeAcknowledgement = ${SOSFollowUpInterval}, NotifyInitiatorIfNoResponseBeforeAcknowledgement = ${NotifyInitiatorIfNoResponse ? 1 : 0},
-MaxReminderCountAfterAcknowledgement = ${SOSFollowUpCountSection2}, NotifyNoResponseBeforeAcknowledgementMessage=${toSqlNVarChar(SOSInitiatorMessage)},
-ReminderIntervalMinutesAfterAcknowledgement = ${SOSFollowUpIntervalSection2},NotifyNoResponseAfterAcknowledgementMessage=${toSqlNVarChar(SOSAllRespondersMessage)},
- NotifyInitiatorAndResponderIfNoResponseAfterAcknowledgement = ${NotifyAllRespondersIfNoResponse ? 1 : 0},IsReminderEnabledAfterAcknowledgement=${enableSOSFollowUpsSection2 ? 1 : 0},
-INTEGRATION_CONFIGURE = ${toSqlNVarChar(integrationPanelDraft)}, SHOW_SOS_BUTTON = ${AllowUsersToSendSosRequest ? 1 : 0}, LAST_UPDATED_BY = '${userId}'
-WHERE user_tenant_id = (select top 1 user_tenant_id from MSTeamsInstallationDetails where team_id = '${teamId}')`;
-
-    await pool.request().query(updateQuery);
+    await accessRepo.setAdmins(tenantId, selectedUserStr, userId);
     isUpdated = true;
   } catch (err) {
     console.log(err);
-    isUpdated = false;
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userId,
-      "error in updateSuperUserDataByUserAadObjId",
-    );
+    processSafetyBotError(err, teamId, "", userId, "error in updateSuperUserDataByUserAadObjId");
   }
-  return Promise.resolve(isUpdated);
+  return isUpdated;
 };
 
-const saveNARespSelectedTeams = async (
-  cuurteamId,
-  selectedTeams,
-  userAadObjId,
-) => {
+/** Teams channels that get the "not responded" summary (TenantAlertChannel). */
+const saveNARespSelectedTeams = async (cuurteamId, selectedTeams, userAadObjId) => {
   try {
-    const selectQuery = `select user_tenant_id from MSTeamsInstallationDetails where team_id = '${cuurteamId}';`;
-    let res = await db.getDataFromDB(selectQuery, userAadObjId);
-    if (res != null && res.length > 0) {
-      const tenantId = res[0]["user_tenant_id"];
-      let sqlSave = `Delete from MSTeamsNAResponseSelectedTeams where tenantId = '${tenantId}'; `;
-      pool = await getActivePoolPromise();
-      if (selectedTeams && selectedTeams.length > 0) {
-        selectedTeams.forEach((team) => {
-          const { teamId, teamName, channelId, channelName } = team;
-          sqlSave += ` insert into MSTeamsNAResponseSelectedTeams (tenantId, teamId, teamName, channelId, channelName) values ('${tenantId}', '${cuurteamId}', N'${teamName}', '${teamId}', N'${channelName}'); `;
-        });
-      }
-      pool.request().query(sqlSave);
-    }
-  } catch (err) {
-    console.log(err);
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      userAadObjId,
-      "error in saveNARespSelectedTeams selectedTeams=" + selectedTeams,
+    const tenantId = await tenantRepo.getTenantIdByTeam(cuurteamId);
+    if (!tenantId) return;
+    // legacy row shape: teamId = selected team, channelId/channelName = its channel
+    const rows = (selectedTeams || []).map((t) => ({ teamId: t.teamId, channelId: t.channelId, channelName: t.channelName }));
+    await q(
+      `DELETE FROM dbo.TenantAlertChannel WHERE TenantId = @tenantId;
+       INSERT INTO dbo.TenantAlertChannel (TenantId, TeamId, ChannelId, ChannelName)
+       SELECT @tenantId, j.teamId, j.channelId, j.channelName
+       FROM OPENJSON(@rows) WITH (teamId nvarchar(256), channelId nvarchar(256), channelName nvarchar(256)) j
+       WHERE j.channelId IS NOT NULL
+         AND EXISTS (SELECT 1 FROM dbo.Team t WHERE t.TeamId = j.teamId AND t.TenantId = @tenantId);`,
+      { tenantId: nv(tenantId), rows: json(rows) },
+      "dbOperations.saveNARespSelectedTeams",
     );
+  } catch (err) {
+    processSafetyBotError(err, cuurteamId, "", userAadObjId, "error in saveNARespSelectedTeams selectedTeams=" + JSON.stringify(selectedTeams));
   }
 };
 
 const updateCompanyData = async (userId, teamId, teamName = "") => {
+  // Legacy moved a personal install row onto a team. Team installs now go through insertCompanyData.
   try {
-    pool = await getActivePoolPromise();
-    const updateQuery = `UPDATE MSTeamsInstallationDetails SET team_id = '${teamId}', team_name = N'${teamName}' WHERE user_id = '${userId}' `;
-
-    await pool.request().query(updateQuery);
-
-    // return Promise.resolve();
+    if (teamId && teamName) await teamRepo.rename(teamId, teamName);
   } catch (err) {
     console.log(err);
   }
@@ -1038,16 +608,17 @@ const updateCompanyData = async (userId, teamId, teamName = "") => {
 
 const addFeedbackData = async (feedbackDataObj) => {
   try {
-    let values = Object.keys(feedbackDataObj).map(
-      (key) => feedbackDataObj[key],
+    const { userId, teamId, userEmail, feedbackContent } = feedbackDataObj || {};
+    const tenantId = teamId ? await tenantRepo.getTenantIdByTeam(teamId) : null;
+    return await one(
+      `INSERT INTO dbo.Feedback (TenantId, BotUserId, OriginTeamId, Email, Content)
+       OUTPUT inserted.FeedbackId AS id VALUES (@tenantId, @bot, @teamId, @email, @content)`,
+      { tenantId: nv(tenantId), bot: nv(userId), teamId: nv(teamId), email: nv(userEmail), content: nvMax(feedbackContent) },
+      "dbOperations.addFeedbackData",
     );
-    const res = await db.insertDataIntoDB("MSTeamsFeedback", values);
-
-    if (res.length > 0) {
-      return Promise.resolve(res[0]);
-    }
   } catch (err) {
     console.log(err);
+    processSafetyBotError(err, "", "", "", "error in addFeedbackData");
   }
 };
 
@@ -1061,64 +632,46 @@ const saveLog = async (sqlLog) => {
   }
 };
 
+/**
+ * Legacy returned install rows (one per team). Now: one row per installed team of the tenant.
+ * filter: legacy SQL fragments; "isUserInfoSaved" filters match nothing (rosters are saved at install).
+ */
 const getCompanyDataByTenantId = async (tenantId, filter = null) => {
   let result = null;
-  let sqlCompanyData = "";
   try {
-    if (filter) {
-      sqlCompanyData = `select id, user_tenant_id, user_obj_id, team_id, serviceUrl,team_name from MSTeamsInstallationDetails 
-    where user_tenant_id = '${tenantId}' ${filter} `;
-    } else {
-      sqlCompanyData = `select id, user_tenant_id, user_obj_id, team_id, serviceUrl,team_name from MSTeamsInstallationDetails 
-    where user_tenant_id = '${tenantId}'  `;
-    }
-
-    result = await db.getDataFromDB(sqlCompanyData);
-  } catch (err) {
-    processSafetyBotError(
-      err,
-      "",
-      "",
-      "",
-      "error in getCompanyDataByTenantId tenantId=" +
-        tenantId +
-        " filter=" +
-        filter,
+    if (filter && /isUserInfoSaved/i.test(filter)) return [];
+    result = await q(
+      `SELECT NULL AS id, tm.TenantId AS user_tenant_id, t.InstalledByAadObjectId AS user_obj_id, tm.TeamId AS team_id,
+              COALESCE(tm.ServiceUrl, t.ServiceUrl) AS serviceUrl, tm.Name AS team_name
+       FROM dbo.Team tm JOIN dbo.Tenant t ON t.TenantId = tm.TenantId
+       WHERE tm.TenantId = @tenantId AND tm.IsBotInstalled = 1`,
+      { tenantId: nv(tenantId) },
+      "dbOperations.getCompanyDataByTenantId",
     );
+  } catch (err) {
+    processSafetyBotError(err, "", "", "", "error in getCompanyDataByTenantId tenantId=" + tenantId + " filter=" + filter);
   }
-  return Promise.resolve(result);
+  return result;
 };
+/** Legacy-shaped user rows by aad id (any tenant). */
 const getUserById = async (userAadObjId) => {
   let result = null;
   try {
-    const qry = `select * from MSTeamsTeamsUsers where user_aadobject_id = '${userAadObjId}'`;
-    result = await db.getDataFromDB(qry);
+    const u = await tenantUserRepo.getByAadAnyTenant(userAadObjId);
+    result = u ? [u] : [];
   } catch (err) {
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      "",
-      "error in renameTeam tenantId=" + tenantId + " teamName=" + teamName,
-    );
+    processSafetyBotError(err, "", "", userAadObjId, "error in getUserById");
   }
-  return Promise.resolve(result);
+  return result;
 };
 const renameTeam = async (teamId, teamName, tenantId) => {
   let result = null;
   try {
-    const sqlUpdateTeamName = `update msteamsinstallationdetails set team_name = N'${teamName.replaceApostrophe()}' where team_id = '${teamId}' and user_tenant_id = '${tenantId}'`;
-    result = await db.updateDataIntoDB(sqlUpdateTeamName);
+    result = await teamRepo.rename(teamId, teamName);
   } catch (err) {
-    processSafetyBotError(
-      err,
-      teamId,
-      "",
-      "",
-      "error in renameTeam tenantId=" + tenantId + " teamName=" + teamName,
-    );
+    processSafetyBotError(err, teamId, "", "", "error in renameTeam tenantId=" + tenantId + " teamName=" + teamName);
   }
-  return Promise.resolve(result);
+  return result;
 };
 
 module.exports = {

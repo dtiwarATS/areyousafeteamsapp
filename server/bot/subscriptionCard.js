@@ -1151,7 +1151,7 @@ const getWelcomeMessageCardForChannel = (userName, userId) => {
   };
 };
 
-const getFreeTeamAccessConfirmCard = (installationId) => {
+const getFreeTeamAccessConfirmCard = (installationId, tenantId) => {
   return {
     $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
     type: "AdaptiveCard",
@@ -1197,6 +1197,7 @@ const getFreeTeamAccessConfirmCard = (installationId) => {
                     style: "positive",
                     data: {
                       installationId,
+                      tenantId,
                     },
                   },
                 ],

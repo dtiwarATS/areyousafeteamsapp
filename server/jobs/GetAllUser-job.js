@@ -3,6 +3,7 @@ const poolPromise = require("../db/dbConn");
 const qs = require("qs");
 const { parentPort } = require("worker_threads");
 const sql = require("mssql");
+const { tenantUserRepo } = require("../db/repos");
 
 async function getAccessToken() {
   let data = new FormData();
@@ -68,58 +69,15 @@ async function insertUsersIfNotExist(users, teamId, tenantId) {
       const batch = users.slice(i, i + BATCH_SIZE);
 
       for (const user of batch) {
-        const query = `
-          MERGE INTO MSTeamsTeamsUsers WITH (HOLDLOCK) AS target
-          USING (VALUES (
-            @team_id, @user_aadobject_id, @user_name, @email, @userPrincipalName,
-            @tenantid, @userRole, @hasLicense, @COUNTRY, @CITY, @STATE, @DEPARTMENT, @IS_TEAM_MEMBER
-          )) AS source (
-            team_id, user_aadobject_id, user_name, email, userPrincipalName,
-            tenantid, userRole, hasLicense, COUNTRY, CITY, STATE, DEPARTMENT, IS_TEAM_MEMBER
-          )
-          ON target.team_id = source.team_id
-             AND target.user_aadobject_id = source.user_aadobject_id
-          WHEN MATCHED THEN
-            UPDATE SET
-              user_name = source.user_name,
-              email = source.email,
-              userPrincipalName = source.userPrincipalName,
-              COUNTRY = source.COUNTRY,
-              CITY = source.CITY,
-              STATE = source.STATE,
-              DEPARTMENT = source.DEPARTMENT,
-              LAST_UPDATED_BY = 'SYSTEM'
-          WHEN NOT MATCHED THEN
-            INSERT (
-              team_id, user_aadobject_id, user_name, email, userPrincipalName,
-              tenantid, userRole, hasLicense, COUNTRY, CITY, STATE, DEPARTMENT, IS_TEAM_MEMBER
-            )
-            VALUES (
-              source.team_id, source.user_aadobject_id, source.user_name, source.email, source.userPrincipalName,
-              source.tenantid, source.userRole, source.hasLicense, source.COUNTRY, source.CITY, source.STATE, source.DEPARTMENT, source.IS_TEAM_MEMBER
-            );
-        `;
-
-        await pool
-          .request()
-          .input("team_id", sql.NVarChar, teamId)
-          .input("user_aadobject_id", sql.NVarChar, user.id)
-          .input("user_name", sql.NVarChar, user.displayName)
-          .input("email", sql.NVarChar, user.mail || "")
-          .input(
-            "userPrincipalName",
-            sql.NVarChar,
-            user.userPrincipalName || ""
-          )
-          .input("tenantid", sql.NVarChar, tenantId)
-          .input("userRole", sql.NVarChar, user.userRole || "User")
-          .input("hasLicense", sql.Bit, 0)
-          .input("COUNTRY", sql.NVarChar, user.country || "")
-          .input("CITY", sql.NVarChar, user.city || "")
-          .input("STATE", sql.NVarChar, user.state || "")
-          .input("DEPARTMENT", sql.NVarChar, user.department || "")
-          .input("IS_TEAM_MEMBER", sql.Bit, 0)
-          .query(query);
+        // tenant model: no team link (Graph pull = policy-style entry, D1)
+        await tenantUserRepo.upsertMembers(tenantId, [{
+          aad: user.id, bot: null, name: user.displayName || null, email: user.mail || null,
+          upn: user.userPrincipalName || null, role: user.userRole || "User",
+        }], { source: "Policy" });
+        await tenantUserRepo.updateByAad(tenantId, user.id, {
+          COUNTRY: user.country || "", CITY: user.city || "", STATE: user.state || "", DEPARTMENT: user.department || "",
+          LAST_UPDATED_BY: "SYSTEM",
+        });
       }
 
       console.log(

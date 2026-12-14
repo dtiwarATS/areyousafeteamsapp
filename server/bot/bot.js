@@ -63,6 +63,7 @@ require("dotenv").config({ path: ENV_FILE });
 const ALL_USERS = "allusers";
 const SELECTED_USERS = "selectedusers";
 const db = require("../db");
+const { tenantRepo, sosRepo } = require("../db/repos");
 const { AYSLog } = require("../utils/log");
 const { sendTwilioMessage, sanitizeSmsText } = require("../utils/smsText");
 const {
@@ -270,23 +271,20 @@ const selectResponseCard = async (context, user) => {
 };
 
 const markFreeAccessConfirmMessageSent = async (action) => {
-  const installationId = Number(action?.data?.installationId);
-  if (!Number.isInteger(installationId)) {
+  const tenantId = action?.data?.tenantId;
+  if (!tenantId) {
     return;
   }
   try {
-    await db.updateDataIntoDB(
-      `UPDATE MSTeamsInstallationDetails SET freeAccessConfirmMessageSent = 1 WHERE id = ${installationId}`,
-      "",
-    );
+    await tenantRepo.updateTenantFlags(tenantId, { freeAccessConfirmMessageSent: 1 });
   } catch (err) {
     processSafetyBotError(
       err,
       "",
       "",
       "",
-      "error in markFreeAccessConfirmMessageSent installationId=" +
-        installationId,
+      "error in markFreeAccessConfirmMessageSent tenantId=" +
+        tenantId,
     );
   }
 };
@@ -370,13 +368,7 @@ const updateServiceUrl = async (context, tenantId) => {
     const teams = await incidentService.getAllTeamsIdByTenantId(tenantId);
     if (teams != null && teams.length > 0) {
       const serviceUrl = context.activity.serviceUrl;
-      let installationids = [];
-      for (let i = 0; i < teams.length; i++) {
-        installationids.push(teams[i].id);
-      }
-      if (installationids.length > 0) {
-        await incidentService.saveServiceUrl(installationids, serviceUrl);
-      }
+      await incidentService.saveServiceUrl(tenantId, serviceUrl);
     }
   } catch (err) {
     console.log(err);
@@ -1848,16 +1840,9 @@ const sendIncResponseToSelectedMembers = async (
             userAadObjId,
           );
           log.addLog(` activityId :  ${result.activityId} `);
-          if (result.activityId != null) {
-            sql += `INSERT INTO MSTeamsIncResponseUserTS(incResponseSelectedUserId, runAt, conversationId, activityId) VALUES(${u.id}, '${runAt}', '${result.conversationId}', '${result.activityId}');`;
-          }
+          // activity ids were stored in MSTeamsIncResponseUserTS, which was never read (dropped)
         }),
       );
-    }
-    if (sql != "") {
-      log.addLog(` sql Insert saveIncResponseUserTS start`);
-      await incidentService.saveIncResponseUserTS(sql, userAadObjId);
-      log.addLog(` sql Inser saveIncResponseUserTS end`);
     }
   } catch (err) {
     log.addLog(` An Error occured: ${JSON.stringify(err)}`);
@@ -5079,7 +5064,7 @@ const sendSafetyCheckMessageAsync = async (
             }
             const status = (msgResp?.status == null) ? null : Number(msgResp?.status);
             const error = (msgResp?.error == null) ? null : msgResp?.error;
-            sqlUpdateMsgDeliveryStatus += ` update MSTeamsMemberResponses set is_message_delivered = ${isMessageDelivered}, message_delivery_status = ${status}, message_delivery_error = '${error}' where inc_id = ${incId} and user_id = '${msgResp.userId}'; `;
+            sqlUpdateMsgDeliveryStatus += ` UPDATE x SET IsDelivered = ${isMessageDelivered}, DeliveryStatus = ${Number.isNaN(status) ? null : status}, DeliveryError = ${error == null ? "NULL" : "N'" + String(error).replace(/'/g, "''") + "'"}, UpdatedOn = SYSUTCDATETIME() FROM dbo.IncidentResponse x JOIN dbo.IncidentRun r ON r.IncidentRunId = x.IncidentRunId AND r.RunNo = 1 AND r.IncidentId = ${Number(incId)} JOIN dbo.TenantUser u ON u.TenantUserId = x.TenantUserId AND u.BotUserId = '${String(msgResp.userId).replace(/'/g, "''")}'; `;
  
             if (updateStartTime == null) {
               updateStartTime = (new Date()).getTime();
@@ -7053,7 +7038,7 @@ const addteamsusers = async (context) => {
                 allTeamMembers,
               ).isUserInfoSaved;
               if (isUserInfoSaved) {
-                sqlUpdateIsUserInfoSavedFlag += ` update MSTeamsInstallationDetails set isUserInfoSaved = 1 where id = ${id}; `;
+                // isUserInfoSaved is always 1 in the tenant model: nothing to flag
               }
               log.addLog(`isUserInfoSaved: ${isUserInfoSaved} `);
             }

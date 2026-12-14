@@ -319,7 +319,7 @@ const { runGuardedJob } = require("../utils/jobGuard");
           }
         }
       };
-      //let querry = `select mstm.* ,mst.* from MSTeamsMemberResponses mstm left join MSTeamsIncidents MST on mst.id = mstm.inc_id where response=0 and inc_id IN (select ID from [dbo].[MSTeamsIncidents] where EnableSendReminders=1  and INC_STATUS_ID=1 )`;
+      //let querry = `select mstm.* ,mst.* from dbo.vw_LegacyMemberResponse mstm left join dbo.vw_LegacyIncident MST on mst.id = mstm.inc_id where response=0 and inc_id IN (select ID from dbo.vw_LegacyIncident where EnableSendReminders=1  and INC_STATUS_ID=1 )`;
       let querry = `SELECT 
     mstm.*,
     mst.*,
@@ -327,8 +327,8 @@ const { runGuardedJob } = require("../utils/jobGuard");
     mtu.email,
     mtu.LANGUAGE_ID,
     mtu.conversationId
-FROM MSTeamsMemberResponses mstm
-INNER JOIN MSTeamsIncidents mst 
+FROM dbo.vw_LegacyMemberResponse mstm
+INNER JOIN dbo.vw_LegacyIncident mst 
     ON mst.id = mstm.inc_id
     AND mst.EnableSendReminders = 1
     AND mst.INC_STATUS_ID = 1
@@ -341,7 +341,7 @@ OUTER APPLY (
         email,
         LANGUAGE_ID,
         conversationId
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE user_id = mstm.user_id
 ) mtu
 WHERE mstm.response = 0
@@ -357,17 +357,17 @@ WHERE mstm.response = 0
     mstm.user_id,
     mstm.inc_id,
     Mmrr.id AS MemberResponsesRecurrId
-FROM MSTeamsMemberResponsesRecurr Mmrr
-INNER JOIN MSTeamsMemberResponses mstm
+FROM dbo.vw_LegacyMemberResponseRecurr Mmrr
+INNER JOIN dbo.vw_LegacyMemberResponse mstm
     ON mstm.id = Mmrr.memberResponsesId
-INNER JOIN MSTeamsIncidents mst
+INNER JOIN dbo.vw_LegacyIncident mst
     ON mst.id = mstm.inc_id
     AND mst.EnableSendReminders = 1
     AND mst.INC_STATUS_ID = 1
     AND mst.SendRemindersCount > 0
     AND mst.SendRemindersTime > 0
     AND mst.inc_type = 'reccurringIncident'
-INNER JOIN MSTEAMS_SUB_EVENT mse
+INNER JOIN dbo.vw_LegacySubEvent mse
     ON mse.INC_ID = mstm.inc_id
     AND mse.LAST_RUN_AT = Mmrr.runAt
 OUTER APPLY (
@@ -376,14 +376,14 @@ OUTER APPLY (
         email,
         LANGUAGE_ID,
         conversationId
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE user_id = mstm.user_id
 ) mtu
 WHERE Mmrr.response = 0 AND ISNULL(Mmrr.SendRemindersCounter, 0) < mst.SendRemindersCount and Mmrr.is_message_delivered=1;`;
 
       const pendingIncidents = await db.getDataFromDB(`
     SELECT TOP 1 1 AS hasWork
-    FROM MSTeamsIncidents
+    FROM dbo.vw_LegacyIncident
     WHERE EnableSendReminders = 1
       AND INC_STATUS_ID = 1
       AND SendRemindersCount > 0

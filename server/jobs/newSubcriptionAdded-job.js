@@ -105,9 +105,9 @@ const { runGuardedJob } = require("../utils/jobGuard");
   let sqlNewSubcription = `select distinct sd.ID, usr.user_aadobject_id, usr.user_id, usr.user_name, sd.TenantId tenantid, inst.serviceUrl, sd.SubscriptionType, 
     sd.TermUnit, convert(varchar, sd.SubscriptionDate, 101) SubscriptionDate, convert(varchar, sd.ExpiryDate, 101) ExpiryDate,
     sd.UserLimit memberCount
-    from MSTeamsSubscriptionDetails sd
-    left join MSTeamsInstallationDetails inst on inst.SubscriptionDetailsId = sd.ID
-    left join MSTeamsTeamsUsers usr on usr.user_aadobject_id = sd.UserAadObjId
+    from dbo.vw_LegacySubscription sd
+    left join dbo.vw_LegacyInstallation inst on inst.SubscriptionDetailsId = sd.ID
+    left join dbo.vw_LegacyTeamsUser usr on usr.user_aadobject_id = sd.UserAadObjId
     where sd.SubscriptionType in (3) and isProcessed = 0`;
   await sendProactiveMessage(sqlNewSubcription, "newSubscription");
     },

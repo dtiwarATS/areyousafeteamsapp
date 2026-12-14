@@ -312,7 +312,7 @@ router.post("/sos-send", async (req, res) => {
   }
 });
 
-/** Close SOS — updates MSTeamsAssistance status for the mapped team. */
+/** Close SOS — updates vw_LegacyAssistance status for the mapped team. */
 router.post("/sos-close", async (req, res) => {
   const ids = requireMappedIds(req, res);
   if (!ids) return;

@@ -267,7 +267,7 @@ const getPhoneIntegrationContextForTenant = async (tenantId) => {
       PHONE_FIELD,
       IS_APP_PERMISSION_GRANTED,
       team_id AS teamId
-    FROM MSTeamsInstallationDetails
+    FROM dbo.vw_LegacyInstallation
     WHERE user_tenant_id = N'${safeTenant}'
     ORDER BY created_date asc
   `;
@@ -347,7 +347,7 @@ const getAllSpreadsheetPhoneUserIdSet = async (tenantId) => {
     SELECT DISTINCT
       user_aadobject_id AS userId,
       PHONE_NUMBER AS phoneNumber
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = N'${safeTenant}'
       AND user_aadobject_id IS NOT NULL
       AND user_aadobject_id <> ''
@@ -385,7 +385,7 @@ const getAllEmailEligibleUserIdSet = async (tenantId) => {
     SELECT DISTINCT
       user_aadobject_id AS userId,
       email AS email
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = N'${safeTenant}'
       AND user_aadobject_id IS NOT NULL
       AND user_aadobject_id <> ''
@@ -422,7 +422,7 @@ const getEmailEligibleUserIdSet = async (tenantId, candidateUserIds) => {
     SELECT DISTINCT
       user_aadobject_id AS userId,
       email AS email
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = N'${safeTenant}'
       AND user_aadobject_id IN (${idList})
       AND email IS NOT NULL
@@ -464,7 +464,7 @@ const getAllTenantUserIds = async (tenantId) => {
   const safeTenant = escapeSql(tenantId);
   const qry = `
     SELECT DISTINCT user_aadobject_id AS userId
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = N'${safeTenant}'
       AND user_aadobject_id IS NOT NULL
       AND user_aadobject_id <> ''
@@ -805,7 +805,7 @@ const getConsentUserList = async ({
         u.user_aadobject_id AS UserId,
         MAX(u.user_name) AS UserName,
         MAX(c.ConsentStatus) AS ConsentStatus
-      FROM MSTeamsTeamsUsers u
+      FROM dbo.vw_LegacyTeamsUser u
       LEFT JOIN UserNotificationConsent c
         ON c.TenantId = u.tenantid
        AND c.UserId = u.user_aadobject_id
@@ -950,7 +950,7 @@ const getUsersNeedingConsent = async (tenantId, channels) => {
   const safeTenant = escapeSql(tenantId);
   const valuesList = chs.map((ch) => `(N'${escapeSql(ch)}')`).join(",");
 
-  // One row per AAD user even when MSTeamsTeamsUsers has multiple team rows.
+  // One row per AAD user even when dbo.vw_LegacyTeamsUser has multiple team rows.
   // Prefer a row that already has conversationId.
   const qry = `
     SELECT UserId, UserName, TeamsUserId, ConversationId
@@ -971,7 +971,7 @@ const getUsersNeedingConsent = async (tenantId, channels) => {
             END,
             u.id DESC
         ) AS rn
-      FROM MSTeamsTeamsUsers u
+      FROM dbo.vw_LegacyTeamsUser u
       WHERE u.tenantid = N'${safeTenant}'
         AND u.user_aadobject_id IS NOT NULL
         AND u.user_aadobject_id <> ''
@@ -1008,7 +1008,7 @@ const getUserConversationDetails = async (tenantId, userIds) => {
       user_name AS UserName,
       user_id AS TeamsUserId,
       conversationId AS ConversationId
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = N'${safeTenant}'
       AND user_aadobject_id IN (${idList})
   `;
@@ -1069,9 +1069,9 @@ const normalizeStoredConversationId = (value) => {
 
 /**
  * One Adaptive Card per AAD user. Same person can have multiple
- * MSTeamsTeamsUsers rows (multi-team) — DISTINCT on all columns still
+ * dbo.vw_LegacyTeamsUser rows (multi-team) — DISTINCT on all columns still
  * returns duplicates and caused double notifications.
- * MSTeamsTeamsUsers rows (multi-team).
+ * dbo.vw_LegacyTeamsUser rows (multi-team).
  */
 const dedupeRecipientsByUserId = (recipients) => {
   const map = new Map();
@@ -1103,7 +1103,7 @@ const persistConversationId = async (userId, conversationId) => {
   const id = normalizeStoredConversationId(conversationId);
   if (!userId || !id) return;
   const qry = `
-    UPDATE MSTeamsTeamsUsers
+    UPDATE vw_LegacyTeamsUser
     SET conversationId = N'${escapeSql(id)}'
     WHERE user_aadobject_id = N'${escapeSql(userId)}'
       AND (conversationId IS NULL OR conversationId = '' OR conversationId = 'null')
@@ -1362,7 +1362,7 @@ const updateIntegrationOptInFlags = async (
 
   const json = escapeSql(JSON.stringify(config));
   await db.getDataFromDB(
-    `UPDATE MSTeamsInstallationDetails
+    `UPDATE vw_LegacyInstallation
      SET INTEGRATION_CONFIGURE = N'${json}'
      WHERE team_id = N'${safeTeamId}'`,
   );
@@ -1854,7 +1854,7 @@ const getSpreadsheetPhoneUserIdSet = async (tenantId, candidateUserIds) => {
     SELECT DISTINCT
       user_aadobject_id AS userId,
       PHONE_NUMBER AS phoneNumber
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = N'${safeTenant}'
       AND user_aadobject_id IN (${idList})
       AND PHONE_NUMBER IS NOT NULL
@@ -2039,7 +2039,7 @@ const listTenantsForPhoneEligibleConsentJob = async () => {
           PARTITION BY user_tenant_id
           ORDER BY created_date ASC
         ) AS rn
-      FROM MSTeamsInstallationDetails i
+      FROM dbo.vw_LegacyInstallation i
       WHERE user_tenant_id IS NOT NULL
         AND user_tenant_id <> ''
         AND team_id IS NOT NULL

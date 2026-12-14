@@ -9,7 +9,7 @@ const DEFAULT_RESPONSE_OPTIONS = [
 ];
 
 /**
- * Key order must match MSTeamsIncidents columns (Object.keys → insert values).
+ * Key order must match dbo.vw_LegacyIncident columns (Object.keys → insert values).
  * Mirrors CreateIncidentUI setIncObj for a one-time Safety Check.
  */
 function buildOnetimeIncDataLikeTab({

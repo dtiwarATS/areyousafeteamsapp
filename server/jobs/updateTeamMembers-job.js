@@ -1,6 +1,7 @@
 const { parentPort } = require("worker_threads");
 const { AYSLog } = require("../utils/log");
 const db = require("../db");
+const { tenantUserRepo, teamRepo, accessRepo } = require("../db/repos");
 const { processSafetyBotError } = require("../models/processError");
 const { runGuardedJob } = require("../utils/jobGuard");
 const { activeTeamSql } = require("../utils/activeTenantFilter");
@@ -19,7 +20,7 @@ const {
         // Get all active teams from database
         const teamsQuery = `
       SELECT team_id, serviceUrl, user_tenant_id 
-      FROM MSTeamsInstallationDetails i
+      FROM dbo.vw_LegacyInstallation i
       WHERE uninstallation_date IS NULL and team_id != ''
         AND ${activeTeamSql("i.team_id")}
     `;
@@ -68,58 +69,16 @@ const {
 
                 currentMemberObjectIds.push(memberObjectId.replace(/'/g, "''"));
 
-                const updateQuery = `
-                        MERGE INTO MSTeamsTeamsUsers WITH (HOLDLOCK) AS target
-                        USING (VALUES (
-                            '${team.team_id}',
-                            '${memberObjectId}',
-                            '${member.id}',
-                            N'${memberName.replace(/'/g, "''")}',
-                            '${memberEmail.replace(/'/g, "''")}',
-                            '${memberPrincipalName.replace(/'/g, "''")}',
-                            '${memberRole}',
-                            '${team.user_tenant_id}'
-                        )) AS source (
-                            team_id, user_aadobject_id, user_id, user_name, email, userPrincipalName, userRole, tenantid
-                        )
-                        ON target.team_id = source.team_id
-                           AND target.user_aadobject_id = source.user_aadobject_id
-                        WHEN MATCHED THEN
-                            UPDATE SET
-                                user_id = source.user_id,
-                                user_name = source.user_name,
-                                email = source.email,
-                                userPrincipalName = source.userPrincipalName,
-                                userRole = source.userRole,
-                                tenantid = source.tenantid,
-                                LAST_UPDATED_BY = 'SYSTEM'
-                        WHEN NOT MATCHED THEN
-                            INSERT (
-                                user_aadobject_id,
-                                user_id,
-                                user_name,
-                                email,
-                                userPrincipalName,
-                                team_id,
-                                userRole,
-                                hasLicense,
-                                tenantid
-                            )
-                            VALUES (
-                                source.user_aadobject_id,
-                                source.user_id,
-                                source.user_name,
-                                source.email,
-                                source.userPrincipalName,
-                                source.team_id,
-                                source.userRole,
-                                1,
-                                source.tenantid
-                            );
-                        `;
-
-                await db.updateDataIntoDB(updateQuery);
               }
+
+              // tenant model: users once per tenant, then (add-only) team links, then seat rebalance (D6)
+              const saved = await tenantUserRepo.upsertMembers(
+                team.user_tenant_id,
+                teamMembers.filter((m) => m.aadObjectId || m.objectId),
+                { source: "TeamRoster" },
+              );
+              await teamRepo.linkMembers(team.team_id, saved.map((s) => s.TenantUserId));
+              await accessRepo.rebalanceSeats(team.user_tenant_id);
 
               // Connector did not return these users, so they are no longer on the team.
               // Skip when the roster has no usable ids so an empty response cannot wipe the team.
@@ -151,7 +110,7 @@ const {
 
                 // Update team status in database
                 const updateTeamStatusQuery = `
-                            UPDATE MSTeamsInstallationDetails 
+                            UPDATE vw_LegacyInstallation 
                             SET BotBlockedByTenant = 1 
                             WHERE team_id = '${team.team_id}'
                         `;

@@ -17,8 +17,8 @@ const freeTeamInstallerQuery = `
     MID.email,
     MID.serviceUrl,
     MID.user_tenant_id
-  FROM MSTeamsInstallationDetails MID
-  INNER JOIN MSTeamsSubscriptionDetails SD
+  FROM dbo.vw_LegacyInstallation MID
+  INNER JOIN dbo.vw_LegacySubscription SD
     ON MID.SubscriptionDetailsId = SD.ID
   WHERE SD.SubscriptionType = 1
     AND MID.uninstallation_date IS NULL
@@ -84,12 +84,9 @@ async function sendFreeTeamMessageSummaryEmail(sentTeams) {
             name: installer.user_name,
           },
         ];
-        const installationId = Number(installer.id);
         const sendResp = await sendProactiveMessaageToUser(
           member,
-          getFreeTeamAccessConfirmCard(
-            Number.isInteger(installationId) ? installationId : null,
-          ),
+          getFreeTeamAccessConfirmCard(null, installer.user_tenant_id),
           null,
           installer.serviceUrl,
           installer.user_tenant_id,

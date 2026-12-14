@@ -93,7 +93,7 @@ async function loadUserContactByAadObjectId(aadObjectId) {
           user_name,
           email,
           user_id
-        FROM MSTeamsTeamsUsers
+        FROM dbo.vw_LegacyTeamsUser
         WHERE LOWER(user_aadobject_id) = LOWER(@aadObjectId)
         ORDER BY CASE
           WHEN email IS NOT NULL AND LTRIM(RTRIM(email)) <> '' THEN 0

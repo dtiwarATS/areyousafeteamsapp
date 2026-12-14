@@ -74,7 +74,7 @@ async function loadTeamMembers(teamId) {
         state,
         department,
         DYNAMIC_LOCATION
-      FROM MSTeamsTeamsUsers
+      FROM dbo.vw_LegacyTeamsUser
       WHERE team_id = @teamId
     `);
   return membersResult.recordset || [];
@@ -95,7 +95,7 @@ async function loadConfiguredLocations(tenantId) {
           DEPARTMENT AS department,
           ISOffice365Location
         FROM [dbo].[LOCATION_CONFIGURATION]
-        WHERE TENENT_ID = @tenantId
+        WHERE TenantId = @tenantId
       `);
     return (result.recordset || []).map((row) => ({
       city: trimOrNull(row.city),
@@ -131,7 +131,7 @@ async function findConfiguredLocation(pool, tenantId, locationQuery) {
           DEPARTMENT AS department,
           ISOffice365Location
         FROM [dbo].[LOCATION_CONFIGURATION]
-        WHERE TENENT_ID = @tenantId
+        WHERE TenantId = @tenantId
           AND (
             LOWER(ISNULL(CITY, '')) LIKE '%' + @q + '%'
             OR LOWER(ISNULL(COUNTRY, '')) LIKE '%' + @q + '%'
@@ -631,10 +631,10 @@ async function createAndSendSafetyCheck(payload) {
  * No new alert tables — uses existing dynamic Advisory / AdvisoryDetail sync.
  */
 /**
- * Lean DB-only list of in-progress MSTeamsIncidents (any INC_TYPE_ID).
+ * Lean DB-only list of in-progress dbo.vw_LegacyIncident (any INC_TYPE_ID).
  * Default window: last 7 days by created_date. Pass sinceDays for older lookback.
  * No weather/travel merge — use get_weather_alerts / get_travel_advisories.
- * Response breakdown stays on get_checkin_status → MSTeamsMemberResponses.
+ * Response breakdown stays on get_checkin_status → dbo.vw_LegacyMemberResponse.
  */
 async function getActiveIncidents({ tenantId, teamId, location, sinceDays }) {
   const loc = trimOrNull(location) || "";
@@ -657,9 +657,9 @@ async function getActiveIncidents({ tenantId, teamId, location, sinceDays }) {
         inc.INC_STATUS_ID AS statusId,
         GLI.LIST_ITEM AS statusLabel,
         inc.created_date AS createdAt
-      FROM dbo.MSTeamsIncidents inc
+      FROM dbo.vw_LegacyIncident inc
       LEFT JOIN dbo.GEN_LIST_ITEM GLI ON GLI.ID = inc.INC_STATUS_ID
-      WHERE inc.team_id = @teamId
+      WHERE inc.TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId)
         AND ISNULL(inc.isSavedAsDraft, 0) = 0
         AND ISNULL(inc.isSaveAsTemplate, 0) = 0
         AND inc.INC_STATUS_ID = 1
@@ -729,8 +729,8 @@ async function resolveLatestSafetyCheckIncidentId(teamId) {
       .input("teamId", sql.NVarChar(256), String(teamId))
       .query(`
         SELECT TOP 1 id AS incidentId
-        FROM dbo.MSTeamsIncidents
-        WHERE team_id = @teamId
+        FROM dbo.vw_LegacyIncident
+        WHERE TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId)
           AND (INC_TYPE_ID = 1 OR INC_TYPE_ID IS NULL)
           AND ISNULL(isSavedAsDraft, 0) = 0
           AND ISNULL(isSaveAsTemplate, 0) = 0
@@ -759,8 +759,8 @@ async function resolveIncidentIdByLocation(teamId, location) {
         .input("loc", sql.NVarChar(256), `%${loc}%`);
       let sqlText = `
         SELECT TOP 1 id AS incidentId, inc_name AS title
-        FROM dbo.MSTeamsIncidents
-        WHERE team_id = @teamId
+        FROM dbo.vw_LegacyIncident
+        WHERE TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId)
           AND ISNULL(isSavedAsDraft, 0) = 0
           AND ISNULL(isSaveAsTemplate, 0) = 0
           AND (

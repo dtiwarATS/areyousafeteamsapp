@@ -67,6 +67,8 @@ const {
   updateSafeMessageqestion3,
 } = require("../models/UpdateCards");
 const db = require("../db");
+const { tenantRepo, tenantUserRepo, teamRepo, accessRepo } = require("../db/repos");
+const { sql: sqlTypes, one: sqlOne } = require("../db/repos/sql");
 const { processSafetyBotError } = require("../models/processError");
 const {
   buildSafeResponseThankYouText,
@@ -413,8 +415,14 @@ class BotActivityHandler extends TeamsActivityHandler {
             (m) => m.id === acvtivityData.from.id,
           );
           try {
-            let selectQuery = `select UserLimit from MSTeamsSubscriptionDetails where ID in (select SubscriptionDetailsId from MSTeamsInstallationDetails where team_id='${teamId}')`;
-            let res = await db.getDataFromDB(selectQuery, "");
+            const res = [(await tenantRepo.getCompanyByTeam(teamId)) || {}];
+            if (res[0].SubscriptionDetailsId) {
+              const sub = await sqlOne(
+                "SELECT UserLimit FROM dbo.TenantSubscription WHERE TenantSubscriptionId = @id",
+                { id: { type: sqlTypes.Int, value: res[0].SubscriptionDetailsId } },
+              );
+              res[0].UserLimit = sub?.UserLimit;
+            }
             // var LicenseLimitCard = await this.getLicenseLimitCard(
             //   allMembersInfo.length,
             //   res[0].UserLimit,
@@ -714,6 +722,14 @@ class BotActivityHandler extends TeamsActivityHandler {
               console.log({ err: err });
             }
             if (userData != null && userData.length > 0) {
+              try {
+                await tenantUserRepo.updateByAad(userData[0].tenantid, userAadObjectId, {
+                  HasPersonalInstall: 1,
+                  conversationId: acvtivityData.conversation.id,
+                });
+              } catch (err) {
+                console.log({ err: err });
+              }
               return;
             }
           }
@@ -853,92 +869,22 @@ class BotActivityHandler extends TeamsActivityHandler {
                     } catch (err) {
                       console.log({ err: err });
                     }
+                    // Tenant-first: the user is stored once per tenant (no copy into every team).
+                    const personalTenantId = acvtivityData.channelData.tenant.id;
+                    await tenantRepo.ensureTenant({
+                      tenantId: personalTenantId,
+                      serviceUrl: acvtivityData.serviceUrl,
+                      source: "Personal",
+                      installer: adminUserInfo,
+                    });
+                    await tenantUserRepo.upsertMembers(personalTenantId, [adminUserInfo], {
+                      source: "Personal",
+                      personalInstall: true,
+                      conversationId: acvtivityData.conversation.id,
+                    });
+                    await accessRepo.rebalanceSeats(personalTenantId);
                     if (companyDataofSameTenantId.length > 0) {
-                      // Insert user data for all teams in parallel
-                      await Promise.all(
-                        companyDataofSameTenantId.map(async (cmpData) => {
-                          try {
-                            console.log({ cmpData });
-                            teamname = cmpData.team_name;
-
-                            var sql = `
-                    DECLARE @userLimit INT, @licensedUsed INT;
-
-                    -- Get license info
-                    SELECT TOP 1
-                        @userLimit = B.UserLimit,
-                        @licensedUsed = (
-                            SELECT COUNT(DISTINCT user_aadobject_id)
-                            FROM MSTeamsTeamsUsers
-                            WHERE tenantid = '${cmpData.user_tenant_id}'
-                              AND hasLicense = 1
-                              AND team_id = '${cmpData.team_id}'
-                        )
-                    FROM MSTeamsInstallationDetails A
-                    LEFT JOIN MSTeamsSubscriptionDetails B
-                        ON A.SubscriptionDetailsId = B.id
-                    WHERE team_id = '${cmpData.team_id}';
-
-                    -- Merge: Insert if not exists, update if exists
-                    MERGE INTO MSTeamsTeamsUsers WITH (HOLDLOCK) AS target
-                    USING (VALUES
-                        (
-                            '${cmpData.team_id}',
-                            '${adminUserInfo.aadObjectId ?? adminUserInfo.objectId}',
-                            '${adminUserInfo.id}',
-                            N'${adminUserInfo.name.replace(/'/g, "''")}',
-                            '${adminUserInfo.tenantId}',
-                            '${adminUserInfo.userRole}',
-                            '${acvtivityData.conversation.id}',
-                            '${adminUserInfo.email}',
-                            CASE
-                                WHEN @userLimit > 0
-                                     AND @licensedUsed > 0
-                                     AND @licensedUsed < @userLimit
-                                THEN 1
-                                ELSE 0
-                            END
-                        )
-                    ) AS source
-                    (
-                        team_id, user_aadobject_id, user_id, user_name, tenantid, userRole, conversationId, email, hasLicense
-                    )
-                    ON target.user_aadobject_id = source.user_aadobject_id
-                       AND target.team_id = source.team_id
-                    WHEN MATCHED THEN
-                        UPDATE SET
-                            user_id = source.user_id,
-                            conversationId = source.conversationId,
-                            hasLicense = CASE
-                                WHEN @userLimit > 0
-                                     AND @licensedUsed > 0
-                                     AND @licensedUsed < @userLimit
-                                THEN 1
-                                ELSE 0
-                            END
-                    WHEN NOT MATCHED THEN
-                        INSERT (team_id, user_aadobject_id, user_id, user_name, tenantid, userRole, conversationId, email, hasLicense)
-                        VALUES (source.team_id, source.user_aadobject_id, source.user_id, source.user_name, source.tenantid, source.userRole, source.conversationId, source.email, source.hasLicense);
-                    `;
-
-                            await insertData(
-                              sql,
-                              userAadObjectId,
-                              cmpData.team_id,
-                              `personal scope - team_id: ${cmpData.team_id}`,
-                            );
-                          } catch (err) {
-                            processSafetyBotError(
-                              err,
-                              cmpData.team_id,
-                              adminUserInfo.name,
-                              userAadObjectId,
-                              `error inserting user data in personal scope - team_id: ${cmpData.team_id}, team_name: ${cmpData.team_name}`,
-                            );
-                            throw err;
-                          }
-                        }),
-                      );
+                      teamname = companyDataofSameTenantId[0].team_name;
 
                       // Send welcome message asynchronously (fire-and-forget to minimize delay)
                       if (teamname != "" && teamname !== "none") {
@@ -980,7 +926,7 @@ class BotActivityHandler extends TeamsActivityHandler {
                       //                         );
                       //                         // InsertCompanyData uses blank team_id for personal installs.
                       //                         // Update that record to a numeric team_id so it can be referenced consistently.
-                      //                         const updateInstallationSql = `UPDATE MSTeamsInstallationDetails
+                      //                         const updateInstallationSql = `UPDATE vw_LegacyInstallation
                       // SET team_id = '${personalTeamId}',AVAILABLE_FOR='Tenant'
                       // WHERE user_obj_id = '${adminUserInfo.aadObjectId ?? adminUserInfo.objectId}'
                       //   AND (team_id IS NULL OR team_id = '');`;
@@ -997,17 +943,17 @@ class BotActivityHandler extends TeamsActivityHandler {
                       //     @userLimit = B.UserLimit,
                       //     @licensedUsed = (
                       //         SELECT COUNT(DISTINCT user_aadobject_id)
-                      //         FROM MSTeamsTeamsUsers
+                      //         FROM dbo.vw_LegacyTeamsUser
                       //         WHERE tenantid = '${adminUserInfo.tenantId}'
                       //           AND hasLicense = 1
                       //           AND team_id = '${personalTeamId}'
                       //     )
-                      // FROM MSTeamsInstallationDetails A
-                      // LEFT JOIN MSTeamsSubscriptionDetails B
+                      // FROM dbo.vw_LegacyInstallation A
+                      // LEFT JOIN dbo.vw_LegacySubscription B
                       //     ON A.SubscriptionDetailsId = B.id
                       // WHERE team_id = '${personalTeamId}';
                       // -- Merge: Insert if not exists, update if exists
-                      // MERGE INTO MSTeamsTeamsUsers WITH (HOLDLOCK) AS target
+                      // MERGE INTO vw_LegacyTeamsUser WITH (HOLDLOCK) AS target
                       // USING (VALUES
                       //     (
                       //         '${personalTeamId}',
@@ -1101,8 +1047,9 @@ class BotActivityHandler extends TeamsActivityHandler {
         }
       } catch (err) {
         if (err.message == "The tenant admin disabled this bot") {
-          let sqlUpdateBlockedByUser = `UPDATE MSTeamsInstallationDetails set BotBlockedByTenant=1 where team_id='${teamId}'`;
-          db.getDataFromDB(sqlUpdateBlockedByUser, userId);
+          if (teamId) teamRepo.setBlocked(teamId, true).catch(() => {});
+          const blockedTenantId = context?.activity?.conversation?.tenantId || context?.activity?.channelData?.tenant?.id;
+          if (blockedTenantId) tenantRepo.updateTenantFlags(blockedTenantId, { BotBlockedByTenant: 1 }).catch(() => {});
         } else
           processSafetyBotError(
             err,
@@ -1265,6 +1212,12 @@ class BotActivityHandler extends TeamsActivityHandler {
       var action = context.activity.action;
       const conversationType = context.activity.conversation.conversationType;
       if (action == "remove" && conversationType == "personal") {
+        const tid = context.activity.conversation?.tenantId || context.activity.channelData?.tenant?.id;
+        const aad = context.activity.from?.aadObjectId;
+        if (tid && aad) {
+          await tenantUserRepo.setPersonalInstall(tid, aad, false);
+          await tenantRepo.refreshInstallStatus(tid, aad);
+        }
         // await deleteCompanyDataByuserAadObjId(
         //   context?.activity?.from?.aadObjectId
         // );
@@ -1880,7 +1833,7 @@ class BotActivityHandler extends TeamsActivityHandler {
   ) {
     try {
       // Check if anyone has already responded to this request
-      const checkQuery = `SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT FROM MSTeamsAssistance WHERE id = ${requestAssistanceid}`;
+      const checkQuery = `SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT FROM vw_LegacyAssistance WHERE id = ${requestAssistanceid}`;
       const existingResponse = await db.getDataFromDB(checkQuery, userAadObjId);
 
       // Get user info for the requester (an Alarms & Sensors SOS has a system requester)
@@ -1973,7 +1926,7 @@ class BotActivityHandler extends TeamsActivityHandler {
       ) {
         // Someone has already responded - get the first responder's info
         const firstResponderUserId = existingResponse[0].FIRST_RESPONDER;
-        const firstResponderQuery = `SELECT user_id, user_name FROM MSTeamsTeamsUsers WHERE user_aadobject_id = '${firstResponderUserId}'`;
+        const firstResponderQuery = `SELECT user_id, user_name FROM dbo.vw_LegacyTeamsUser WHERE user_aadobject_id = '${firstResponderUserId}'`;
         const firstResponderResult = await db.getDataFromDB(
           firstResponderQuery,
           userAadObjId,
@@ -2081,7 +2034,7 @@ class BotActivityHandler extends TeamsActivityHandler {
       } else {
         // No one has responded yet - update FIRST_RESPONDER and RESPONDED_AT
         // Also initialize after-acknowledgement tracking fields
-        const updateQuery = `UPDATE MSTeamsAssistance 
+        const updateQuery = `UPDATE vw_LegacyAssistance 
           SET FIRST_RESPONDER = '${user.aadObjectId}', 
               FIRST_RESPONDER_RESPONDED_AT = GETDATE(),
               LastUpdatedDateTime = GETDATE(),
@@ -2183,11 +2136,11 @@ class BotActivityHandler extends TeamsActivityHandler {
             );
           });
 
-        // Get all admins from MSTeamsAssistance and send them notification
+        // Get all admins from vw_LegacyAssistance and send them notification
         let otherAdminNames = []; // Store other admin names for acknowledgment message
         let adminInfo = null; // Declare outside try-catch so it's accessible later
         try {
-          const assistanceQuery = `SELECT sent_to_ids FROM MSTeamsAssistance WHERE id = ${requestAssistanceid}`;
+          const assistanceQuery = `SELECT sent_to_ids FROM vw_LegacyAssistance WHERE id = ${requestAssistanceid}`;
           const assistanceData = await db.getDataFromDB(
             assistanceQuery,
             userAadObjId,
@@ -2207,7 +2160,7 @@ class BotActivityHandler extends TeamsActivityHandler {
               .filter((id) => id && id !== "");
 
             if (adminUserIds.length > 0) {
-              // Get admin user info from MSTeamsTeamsUsers
+              // Get admin user info from dbo.vw_LegacyTeamsUser
               const adminIdsStr = adminUserIds.map((id) => `'${id}'`).join(",");
 
               const adminInfoQuery = `
@@ -2224,8 +2177,8 @@ class BotActivityHandler extends TeamsActivityHandler {
             PARTITION BY u.user_id
             ORDER BY d.team_id
         ) AS rn
-    FROM MSTeamsTeamsUsers u
-    INNER JOIN MSTeamsInstallationDetails d
+    FROM dbo.vw_LegacyTeamsUser u
+    INNER JOIN dbo.vw_LegacyInstallation d
         ON u.team_id = d.team_id
     WHERE u.user_id in (${adminIdsStr})
     AND d.serviceUrl IS NOT NULL
@@ -2383,7 +2336,7 @@ WHERE rn = 1;
 
         // Get responder's email from database
         try {
-          const responderEmailQuery = `SELECT email FROM MSTeamsTeamsUsers WHERE user_aadobject_id = '${user.aadObjectId}'`;
+          const responderEmailQuery = `SELECT email FROM dbo.vw_LegacyTeamsUser WHERE user_aadobject_id = '${user.aadObjectId}'`;
           const responderEmailResult = await db.getDataFromDB(
             responderEmailQuery,
             userAadObjId,
@@ -2398,7 +2351,7 @@ WHERE rn = 1;
         // Get requester's email if not already available
         if (!requesterEmail) {
           try {
-            const requesterEmailQuery = `SELECT email FROM MSTeamsTeamsUsers WHERE user_aadobject_id = '${requesterUser.user_aadobject_id}'`;
+            const requesterEmailQuery = `SELECT email FROM dbo.vw_LegacyTeamsUser WHERE user_aadobject_id = '${requesterUser.user_aadobject_id}'`;
             const requesterEmailResult = await db.getDataFromDB(
               requesterEmailQuery,
               userAadObjId,
@@ -2510,9 +2463,9 @@ WHERE rn = 1;
               s.SubscriptionType,
               t.sent_sms_count,
               s.UserLimit
-            FROM MSTeamsTeamsUsers u
-            INNER JOIN MSTeamsInstallationDetails t ON u.team_id = t.team_id
-            LEFT JOIN MSTeamsSubscriptionDetails s ON t.SubscriptionDetailsId = s.ID
+            FROM dbo.vw_LegacyTeamsUser u
+            INNER JOIN dbo.vw_LegacyInstallation t ON u.team_id = t.team_id
+            LEFT JOIN dbo.vw_LegacySubscription s ON t.SubscriptionDetailsId = s.ID
             WHERE u.user_aadobject_id = '${requesterUser.user_aadobject_id}'
             AND t.uninstallation_date IS NULL
             AND t.serviceUrl IS NOT NULL
@@ -2542,8 +2495,8 @@ WHERE rn = 1;
           //     SubscriptionType,
           //     sent_sms_count,
           //     UserLimit
-          //     FROM MSTeamsInstallationDetails t
-          //     LEFT JOIN MSTeamsSubscriptionDetails s ON t.SubscriptionDetailsId = s.ID
+          //     FROM dbo.vw_LegacyInstallation t
+          //     LEFT JOIN dbo.vw_LegacySubscription s ON t.SubscriptionDetailsId = s.ID
           //     WHERE t.user_tenant_id = '${tenantId}' AND t.uninstallation_date IS NULL`;
           //   const companyDataResult = await db.getDataFromDB(companyDataQuery, userAadObjId);
           //   fallbackCompanyData = companyDataResult && companyDataResult.length > 0 ? companyDataResult[0] : null;
@@ -2863,7 +2816,7 @@ WHERE rn = 1;
                   );
                 if (canSendEmail) {
                   try {
-                    const userEmailQuery = `SELECT email FROM MSTeamsTeamsUsers WHERE user_aadobject_id = '${userToNotify.user_aadobject_id}'`;
+                    const userEmailQuery = `SELECT email FROM dbo.vw_LegacyTeamsUser WHERE user_aadobject_id = '${userToNotify.user_aadobject_id}'`;
                     const userEmailResult = await db.getDataFromDB(
                       userEmailQuery,
                       userAadObjId,
@@ -3006,11 +2959,11 @@ WHERE rn = 1;
           a.AfterAcknowledgementResponseStatus,
           t.serviceUrl,
           t.user_tenant_id
-        FROM MSTeamsAssistance a
+        FROM vw_LegacyAssistance a
         OUTER APPLY (
           SELECT TOP 1 t.serviceUrl, t.user_tenant_id
-          FROM MSTeamsTeamsUsers tu
-          INNER JOIN MSTeamsInstallationDetails t
+          FROM dbo.vw_LegacyTeamsUser tu
+          INNER JOIN dbo.vw_LegacyInstallation t
             ON t.team_id = tu.team_id
             AND t.uninstallation_date IS NULL
           WHERE tu.user_id = a.user_id
@@ -3041,7 +2994,7 @@ WHERE rn = 1;
       // Get user info for the person who clicked
       const userInfoQuery = `
         SELECT TOP 1 user_id, user_name, user_aadobject_id
-        FROM MSTeamsTeamsUsers
+        FROM dbo.vw_LegacyTeamsUser
         WHERE user_aadobject_id = '${user.aadObjectId}'
       `;
       const userInfoResult = await db.getDataFromDB(
@@ -3057,7 +3010,7 @@ WHERE rn = 1;
       // Get initiator user info
       const initiatorQuery = `
         SELECT TOP 1 user_id, user_name, user_aadobject_id
-        FROM MSTeamsTeamsUsers
+        FROM dbo.vw_LegacyTeamsUser
         WHERE user_id = '${assistance.user_id}'
       `;
       const initiatorResult = await db.getDataFromDB(
@@ -3075,7 +3028,7 @@ WHERE rn = 1;
 
       // Update response status
       const updateQuery = `
-        UPDATE MSTeamsAssistance 
+        UPDATE vw_LegacyAssistance 
         SET AfterAcknowledgementResponseStatus = '${responseType}',
             AfterAcknowledgementRespondedByUserId = '${responderUser.user_aadobject_id}',
             AfterAcknowledgementRespondedAt = GETDATE(),
@@ -3102,7 +3055,7 @@ WHERE rn = 1;
               user_name,
               user_aadobject_id,
               conversationId
-            FROM MSTeamsTeamsUsers
+            FROM dbo.vw_LegacyTeamsUser
             WHERE user_id IN (${responderIdsStr})
           )
           SELECT
@@ -3117,8 +3070,8 @@ WHERE rn = 1;
             SELECT TOP 1
               t.serviceUrl,
               t.user_tenant_id
-            FROM MSTeamsTeamsUsers tu
-            INNER JOIN MSTeamsInstallationDetails t
+            FROM dbo.vw_LegacyTeamsUser tu
+            INNER JOIN dbo.vw_LegacyInstallation t
               ON t.team_id = tu.team_id
               AND t.uninstallation_date IS NULL
             WHERE tu.user_id = u.user_id

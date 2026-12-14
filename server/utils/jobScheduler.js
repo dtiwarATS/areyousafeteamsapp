@@ -114,19 +114,19 @@ async function getDbWorkloadStats() {
     const result = await pool.request().query(`
       SELECT
         (SELECT COUNT(*)
-         FROM MSTeamsInstallationDetails
+         FROM dbo.vw_LegacyInstallation
          WHERE IS_APP_PERMISSION_GRANTED = 1
            AND IS_APP_PERMISSION_GRANTED != ''
            AND team_id != '') AS permittedTeams,
-        (SELECT COUNT(*) FROM MSTeamsTeamsUsers) AS totalUsers,
+        (SELECT COUNT(*) FROM dbo.vw_LegacyTeamsUser) AS totalUsers,
         (SELECT COUNT(*)
-         FROM MSTeamsIncidents
+         FROM dbo.vw_LegacyIncident
          WHERE EnableSendReminders = 1
            AND INC_STATUS_ID = 1
            AND SendRemindersCount > 0
            AND SendRemindersTime > 0) AS activeReminderIncidents,
         (SELECT COUNT(*)
-         FROM MSTeamsAssistance
+         FROM vw_LegacyAssistance
          WHERE (status IS NULL OR status <> 'Closed')) AS openSosRequests;
     `);
 

@@ -13,8 +13,8 @@ const dueUninstallQuery = `
     MID.user_id,
     MID.user_name,
     MID.user_obj_id
-  FROM MSTeamsInstallationDetails MID
-  LEFT JOIN MSTeamsSubscriptionDetails SD
+  FROM dbo.vw_LegacyInstallation MID
+  LEFT JOIN dbo.vw_LegacySubscription SD
     ON MID.SubscriptionDetailsId = SD.ID
   WHERE MID.team_id IS NOT NULL
     AND MID.team_id <> ''

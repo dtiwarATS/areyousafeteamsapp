@@ -69,8 +69,8 @@ async function loadIncidentFollowUpContext(incId, userAadObjectId) {
         u.user_aadobject_id AS creator_aadobject_id,
         u.email AS creator_email,
         u.user_name AS creator_user_name
-      FROM MSTeamsIncidents i
-      LEFT JOIN MSTeamsTeamsUsers u
+      FROM dbo.vw_LegacyIncident i
+      LEFT JOIN dbo.vw_LegacyTeamsUser u
         ON (
           u.user_id = i.created_by
           OR LOWER(u.user_aadobject_id) = LOWER(CAST(i.created_by AS NVARCHAR(256)))
@@ -153,7 +153,7 @@ async function getDesktopIncStatusClosedResponse(parsedIncId, userAadObjectId) {
 
 /**
  * Resolve Teams ID (29:1xxx) to AAD Object ID (UUID).
- * Returns null if teamsId is falsy, already a UUID, or not found in MSTeamsTeamsUsers.
+ * Returns null if teamsId is falsy, already a UUID, or not found in dbo.vw_LegacyTeamsUser.
  * @param {string} teamsId - Teams user ID (e.g. 29:1xxx...)
  * @returns {Promise<string|null>} AAD Object ID or null
  */
@@ -174,7 +174,7 @@ async function resolveTeamsIdToAadObjectId(teamsId) {
       .request()
       .input("teamsId", sql.NVarChar(256), trimmed)
       .query(
-        `SELECT TOP 1 user_aadobject_id FROM MSTeamsTeamsUsers WHERE user_id = @teamsId`,
+        `SELECT TOP 1 user_aadobject_id FROM dbo.vw_LegacyTeamsUser WHERE user_id = @teamsId`,
       );
     const row = result?.recordset?.[0];
     return row?.user_aadobject_id || null;
@@ -378,7 +378,7 @@ const handlerForSafetyBotTab = (app) => {
         .input("code", sql.NVarChar(10), code)
         .input("expiresAt", sql.DateTime2, expiresAtUtc)
         .input("userId", sql.NVarChar(256), userId).query(`
-          UPDATE MSTeamsTeamsUsers 
+          UPDATE vw_LegacyTeamsUser 
           SET Generated_code = @code, Generated_code_expires_at = @expiresAt 
           WHERE user_aadobject_id = @userId OR user_id = @userId
         `);
@@ -390,7 +390,7 @@ const handlerForSafetyBotTab = (app) => {
         });
       }
     } catch (err) {
-      console.error("Error saving login code to MSTeamsTeamsUsers:", err);
+      console.error("Error saving login code to dbo.vw_LegacyTeamsUser:", err);
       processSafetyBotError(
         err,
         "",
@@ -437,7 +437,7 @@ const handlerForSafetyBotTab = (app) => {
         .request()
         .input("code", sql.NVarChar(10), code).query(`
           SELECT TOP 1 team_id, user_aadobject_id, user_name, email, tenantid
-          FROM MSTeamsTeamsUsers
+          FROM dbo.vw_LegacyTeamsUser
           WHERE (
               Generated_code = @code
               OR LTRIM(RTRIM(CAST(Generated_code AS NVARCHAR(20)))) = @code
@@ -544,7 +544,7 @@ const handlerForSafetyBotTab = (app) => {
           .request()
           .input("code", sql.NVarChar(10), code).query(`
             SELECT TOP 1 team_id, user_aadobject_id, user_name, email, tenantid
-            FROM MSTeamsTeamsUsers
+            FROM dbo.vw_LegacyTeamsUser
             WHERE Generated_code = @code
               AND Generated_code_expires_at IS NOT NULL
               AND Generated_code_expires_at > SYSUTCDATETIME()
@@ -579,7 +579,7 @@ const handlerForSafetyBotTab = (app) => {
           .request()
           .input("user_aadobject_id", sql.NVarChar(256), userAadObjectId)
           .query(`
-            UPDATE MSTeamsTeamsUsers
+            UPDATE vw_LegacyTeamsUser
             SET Generated_code = NULL, Generated_code_expires_at = NULL
             WHERE user_aadobject_id = @user_aadobject_id
           `);
@@ -867,7 +867,7 @@ const handlerForSafetyBotTab = (app) => {
           )
           .input("team_id", sql.NVarChar(256), normalizedTeamId).query(`
             SELECT TOP 1 user_id, user_name
-            FROM MSTeamsTeamsUsers
+            FROM dbo.vw_LegacyTeamsUser
             WHERE user_aadobject_id = @user_aadobject_id
               AND team_id = @team_id
           `);
@@ -1080,7 +1080,7 @@ const handlerForSafetyBotTab = (app) => {
           )
           .input("team_id", sql.NVarChar(256), normalizedTeamId).query(`
             SELECT TOP 1 user_id, user_name
-            FROM MSTeamsTeamsUsers
+            FROM dbo.vw_LegacyTeamsUser
             WHERE user_aadobject_id = @user_aadobject_id
               AND team_id = @team_id
           `);
@@ -1363,7 +1363,7 @@ const handlerForSafetyBotTab = (app) => {
     try {
       const teamInfo = await incidentService.getUserTeamInfoData(userObjId);
       var memberqery = "";
-      memberqery = `select * from MSTeamsTeamsUsers where team_id in(select team_id from MSTeamsInstallationDetails where user_obj_id='${userObjId}' and IS_APP_PERMISSION_GRANTED is NOT NULL)`;
+      memberqery = `select * from dbo.vw_LegacyTeamsUser where team_id in(select team_id from dbo.vw_LegacyInstallation where user_obj_id='${userObjId}' and IS_APP_PERMISSION_GRANTED is NOT NULL)`;
       var teamsMembers = await db.getDataFromDB(memberqery, userObjId);
       let userAadObjIds = teamsMembers.map((x) => x.user_aadobject_id);
       if (teamInfo[0]?.length && teamInfo) {
@@ -1904,7 +1904,8 @@ const handlerForSafetyBotTab = (app) => {
     const userAadObjId = req.query.userAadObjId;
     try {
       const tabObj = new tab.AreYouSafeTab();
-      const teamsMember = await tabObj.getTeamMembers(teamId, userAadObjId);
+      // scope=tenant: "All teams" in Create Incident (every user of the tenant)
+      const teamsMember = await tabObj.getTeamMembers(teamId, userAadObjId, req.query.scope === "tenant");
       res.send(teamsMember);
     } catch (err) {
       processSafetyBotError(
@@ -3102,7 +3103,7 @@ const handlerForSafetyBotTab = (app) => {
       );
     }
   });
-  /** Allowed MSTeamsAssistance.trigger_source values (?source= on requestAssistance). */
+  /** Allowed vw_LegacyAssistance.trigger_source values (?source= on requestAssistance). */
   const SOS_TRIGGER_SOURCES = [
     "DesktopButton",
     "DesktopHotkey",
@@ -3539,8 +3540,8 @@ const handlerForSafetyBotTab = (app) => {
       if (adminAadObjId) {
         const adminQuery = `SELECT u.user_id, u.user_name, u.user_aadobject_id, u.email, 
           d.serviceUrl, d.user_tenant_id, d.team_id
-          FROM MSTeamsTeamsUsers u
-          LEFT JOIN MSTeamsInstallationDetails d ON u.team_id = d.team_id
+          FROM dbo.vw_LegacyTeamsUser u
+          LEFT JOIN dbo.vw_LegacyInstallation d ON u.team_id = d.team_id
           WHERE u.user_aadobject_id = '${adminAadObjId}' 
           AND d.serviceUrl IS NOT NULL AND d.user_tenant_id IS NOT NULL
           AND d.uninstallation_date IS NULL`;
@@ -3588,7 +3589,7 @@ const handlerForSafetyBotTab = (app) => {
       }
 
       // Get assistance request info (needed to pick the correct multi-team install).
-      const assistanceQuery = `SELECT user_id, sent_to_ids FROM MSTeamsAssistance WHERE id = ${requestAssistanceid}`;
+      const assistanceQuery = `SELECT user_id, sent_to_ids FROM vw_LegacyAssistance WHERE id = ${requestAssistanceid}`;
       const assistanceData = await db.getDataFromDB(
         assistanceQuery,
         adminAadObjId || adminCandidates[0].user_aadobject_id,
@@ -3625,14 +3626,14 @@ const handlerForSafetyBotTab = (app) => {
         ) || adminCandidates[0];
 
       // Check if already responded
-      const checkQuery = `SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT FROM MSTeamsAssistance WHERE id = ${requestAssistanceid}`;
+      const checkQuery = `SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT FROM vw_LegacyAssistance WHERE id = ${requestAssistanceid}`;
       const existingResponse = await db.getDataFromDB(
         checkQuery,
         adminInfo.user_aadobject_id,
       );
 
       // Requester info (needed for acknowledgment Chat/Call links)
-      const requesterQuery = `SELECT user_id, user_name, user_aadobject_id, email FROM MSTeamsTeamsUsers WHERE user_id = '${assistanceData[0].user_id}'`;
+      const requesterQuery = `SELECT user_id, user_name, user_aadobject_id, email FROM dbo.vw_LegacyTeamsUser WHERE user_id = '${assistanceData[0].user_id}'`;
       const requesterInfo = await db.getDataFromDB(
         requesterQuery,
         adminInfo.user_aadobject_id,
@@ -3722,7 +3723,7 @@ const handlerForSafetyBotTab = (app) => {
 
         if (adminUserIds.length > 0) {
           const adminIdsStr = adminUserIds.map((id) => `'${id}'`).join(",");
-          const otherAdminsQuery = `SELECT DISTINCT user_name FROM MSTeamsTeamsUsers WHERE user_id IN (${adminIdsStr})`;
+          const otherAdminsQuery = `SELECT DISTINCT user_name FROM dbo.vw_LegacyTeamsUser WHERE user_id IN (${adminIdsStr})`;
           const otherAdminsResult = await db.getDataFromDB(
             otherAdminsQuery,
             adminInfo.user_aadobject_id,
@@ -3903,8 +3904,8 @@ const handlerForSafetyBotTab = (app) => {
       // Get admin info by aadObjectId
       const adminQuery = `SELECT u.user_id, u.user_name, u.user_aadobject_id, u.email, 
         d.serviceUrl, d.user_tenant_id, d.team_id
-        FROM MSTeamsTeamsUsers u
-        LEFT JOIN MSTeamsInstallationDetails d ON u.team_id = d.team_id
+        FROM dbo.vw_LegacyTeamsUser u
+        LEFT JOIN dbo.vw_LegacyInstallation d ON u.team_id = d.team_id
         WHERE u.user_aadobject_id = '${adminAadObjId}' 
         AND d.serviceUrl IS NOT NULL AND d.user_tenant_id IS NOT NULL
         AND d.uninstallation_date IS NULL`;
@@ -3927,7 +3928,7 @@ const handlerForSafetyBotTab = (app) => {
       }
 
       // Get assistance request info
-      const assistanceQuery = `SELECT user_id, sent_to_ids FROM MSTeamsAssistance WHERE id = ${requestAssistanceid}`;
+      const assistanceQuery = `SELECT user_id, sent_to_ids FROM vw_LegacyAssistance WHERE id = ${requestAssistanceid}`;
       const assistanceData = await db.getDataFromDB(
         assistanceQuery,
         adminInfo.user_aadobject_id,
@@ -3948,7 +3949,7 @@ const handlerForSafetyBotTab = (app) => {
       }
 
       // Check if already responded
-      const checkQuery = `SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT FROM MSTeamsAssistance WHERE id = ${requestAssistanceid}`;
+      const checkQuery = `SELECT FIRST_RESPONDER, FIRST_RESPONDER_RESPONDED_AT FROM vw_LegacyAssistance WHERE id = ${requestAssistanceid}`;
       const existingResponse = await db.getDataFromDB(
         checkQuery,
         adminInfo.user_aadobject_id,
@@ -4016,11 +4017,11 @@ const handlerForSafetyBotTab = (app) => {
       }
 
       // Process acceptance - update database
-      // const updateQuery = `UPDATE MSTeamsAssistance SET FIRST_RESPONDER = '${adminInfo.user_aadobject_id}', FIRST_RESPONDER_RESPONDED_AT = GETDATE() WHERE id = ${requestAssistanceid}`;
+      // const updateQuery = `UPDATE vw_LegacyAssistance SET FIRST_RESPONDER = '${adminInfo.user_aadobject_id}', FIRST_RESPONDER_RESPONDED_AT = GETDATE() WHERE id = ${requestAssistanceid}`;
       // await db.updateDataIntoDB(updateQuery, adminInfo.user_aadobject_id);
 
       // Get requester info
-      const requesterQuery = `SELECT user_id, user_name, user_aadobject_id, email FROM MSTeamsTeamsUsers WHERE user_id = '${assistanceData[0].user_id}'`;
+      const requesterQuery = `SELECT user_id, user_name, user_aadobject_id, email FROM dbo.vw_LegacyTeamsUser WHERE user_id = '${assistanceData[0].user_id}'`;
       const requesterInfo = await db.getDataFromDB(
         requesterQuery,
         adminInfo.user_aadobject_id,
@@ -4043,7 +4044,7 @@ const handlerForSafetyBotTab = (app) => {
 
         if (adminUserIds.length > 0) {
           const adminIdsStr = adminUserIds.map((id) => `'${id}'`).join(",");
-          const otherAdminsQuery = `SELECT DISTINCT user_name FROM MSTeamsTeamsUsers WHERE user_id IN (${adminIdsStr})`;
+          const otherAdminsQuery = `SELECT DISTINCT user_name FROM dbo.vw_LegacyTeamsUser WHERE user_id IN (${adminIdsStr})`;
           const otherAdminsResult = await db.getDataFromDB(
             otherAdminsQuery,
             adminInfo.user_aadobject_id,
@@ -4417,7 +4418,7 @@ const handlerForSafetyBotTab = (app) => {
 
     const source = req.query.source || "office365";
     const tabObj = new tab.AreYouSafeTab();
-    const filterData = await tabObj.getFilterData(teamId, source);
+    const filterData = await tabObj.getFilterData(teamId, source, req.query.scope === "tenant");
     res.send(filterData);
   });
 
@@ -4627,7 +4628,7 @@ const handlerForSafetyBotTab = (app) => {
           const userIdRows =
             (await db.getDataFromDB(
               `SELECT DISTINCT user_aadobject_id AS userId
-               FROM MSTeamsTeamsUsers
+               FROM dbo.vw_LegacyTeamsUser
                WHERE tenantid = N'${String(tenantId).replace(/'/g, "''")}'
                  AND user_aadobject_id IS NOT NULL
                  AND user_aadobject_id <> ''`,
@@ -5512,8 +5513,8 @@ const handlerForSafetyBotTab = (app) => {
       SELECT 
         I.*,
         T.team_name
-      FROM MSTeamsIncidents AS I
-      LEFT JOIN MSTeamsInstallationDetails AS T
+      FROM dbo.vw_LegacyIncident AS I
+      LEFT JOIN dbo.vw_LegacyInstallation AS T
         ON I.team_id = T.team_id
       WHERE I.id = ${eventid}
     `;
@@ -6110,10 +6111,10 @@ SELECT
  
 FROM [dbo].[MessageActivityLog] ACL
  
-LEFT JOIN [dbo].[MSTeamsAssistance] AST
+LEFT JOIN [dbo].[vw_LegacyAssistance] AST
     ON AST.id = ACL.IncidentId
  
-LEFT JOIN [dbo].[MSTeamsTeamsUsers] TU
+LEFT JOIN dbo.vw_LegacyTeamsUser TU
     ON TU.user_aadobject_id = ACL.UserId
  
 WHERE
@@ -7166,10 +7167,10 @@ ORDER BY ACL.EventDateTime DESC;
             LANGUAGE,
             team_id AS teamId,
             team_name AS teamName
-          FROM MSTeamsInstallationDetails
+          FROM dbo.vw_LegacyInstallation
           WHERE team_id IN (
             SELECT TOP 1 team_id
-            FROM MSTeamsTeamsUsers
+            FROM dbo.vw_LegacyTeamsUser
             WHERE user_aadobject_id = @userId
             ORDER BY team_id
           )
@@ -7184,7 +7185,7 @@ ORDER BY ACL.EventDateTime DESC;
             LANGUAGE,
             team_id AS teamId,
             team_name AS teamName
-          FROM MSTeamsInstallationDetails
+          FROM dbo.vw_LegacyInstallation
           WHERE team_id = @teamId
             AND (user_obj_id = @userId OR super_users LIKE @userIdLike)
             AND uninstallation_date IS NULL
@@ -7307,7 +7308,7 @@ ORDER BY ACL.EventDateTime DESC;
 
       let combinedQuery = `
         SELECT COUNTRY, CITY, STATE, DEPARTMENT
-        FROM MSTeamsTeamsUsers
+        FROM dbo.vw_LegacyTeamsUser
         WHERE 
             COUNTRY IS NOT NULL AND LTRIM(RTRIM(COUNTRY)) <> ''
         AND CITY IS NOT NULL AND LTRIM(RTRIM(CITY)) <> ''
@@ -7320,8 +7321,8 @@ ORDER BY ACL.EventDateTime DESC;
             CASE 
                 WHEN EXISTS (
                     SELECT 1
-                    FROM MSTeamsInstallationDetails mid
-                    JOIN MSTeamsTeamsUsers tu
+                    FROM dbo.vw_LegacyInstallation mid
+                    JOIN dbo.vw_LegacyTeamsUser tu
                         ON tu.TEAM_ID = mid.TEAM_ID
                     WHERE mid.FILTER_ENABLED = 1
                       AND tu.user_aadobject_id = @userAadObjId
@@ -7613,10 +7614,9 @@ ORDER BY ACL.EventDateTime DESC;
                 .input("eventId", sql.Int, parseInt(eventId, 10) || 0)
                 .query(
                   `SELECT s.ID, s.BILLING_USAGE_DETAILS
-                   FROM MSTeamsSubscriptionDetails s
-                   INNER JOIN MSTeamsInstallationDetails i ON i.SubscriptionDetailsId = s.ID
-                   INNER JOIN MSTeamsIncidents inc ON inc.team_id = i.team_id
-                   WHERE inc.id = @eventId AND i.SubscriptionDetailsId IS NOT NULL`,
+                   FROM dbo.vw_LegacySubscription s
+                   INNER JOIN dbo.vw_LegacyIncident inc ON inc.TenantId = s.TenantId
+                   WHERE inc.id = @eventId`,
                 );
               const row = selRes?.recordset?.[0];
               if (row) {
@@ -7642,7 +7642,7 @@ ORDER BY ACL.EventDateTime DESC;
                   .input("id", sql.Int, row.ID)
                   .input("json", sql.NVarChar(sql.MAX), newJson)
                   .query(
-                    "UPDATE MSTeamsSubscriptionDetails SET BILLING_USAGE_DETAILS = @json WHERE ID = @id",
+                    "UPDATE vw_LegacySubscription SET BILLING_USAGE_DETAILS = @json WHERE ID = @id",
                   );
                 console.log(
                   "[twilio-status] Updated BILLING_USAGE_DETAILS SMS.usedBalance +",
@@ -7684,8 +7684,8 @@ ORDER BY ACL.EventDateTime DESC;
                 ID2.user_tenant_id,
                 SUM(CASE WHEN TU.hasLicense = 1 THEN 1 ELSE 0 END) AS LICENSED_USERS,
                 SUM(CASE WHEN TU.hasLicense = 0 OR TU.hasLicense IS NULL THEN 1 ELSE 0 END) AS UNLICENSED_COUNT
-            FROM MSTeamsInstallationDetails ID2
-            LEFT JOIN MSTeamsTeamsUsers TU
+            FROM dbo.vw_LegacyInstallation ID2
+            LEFT JOIN dbo.vw_LegacyTeamsUser TU
                 ON TU.TEAM_ID = ID2.TEAM_ID
             GROUP BY ID2.user_tenant_id
         ) U
@@ -7744,15 +7744,15 @@ ORDER BY ACL.EventDateTime DESC;
     SD.SubscriptionType,
     U.LICENSED_USERS,
     U.UNLICENSED_COUNT
-FROM MSTeamsInstallationDetails ID
-INNER JOIN MSTeamsSubscriptionDetails SD
+FROM dbo.vw_LegacyInstallation ID
+INNER JOIN dbo.vw_LegacySubscription SD
     ON ID.SubscriptionDetailsId = SD.ID
 LEFT JOIN (
     SELECT
         TEAM_ID,
         SUM(CASE WHEN hasLicense = 1 THEN 1 ELSE 0 END) AS LICENSED_USERS,
         SUM(CASE WHEN hasLicense = 0 OR hasLicense IS NULL THEN 1 ELSE 0 END) AS UNLICENSED_COUNT
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     GROUP BY TEAM_ID
 ) U
     ON U.TEAM_ID = ID.TEAM_ID
@@ -7768,19 +7768,19 @@ WHERE ID.TEAM_ID = @teamId
     SD.SubscriptionType,
     C.LICENSED_USERS,
     C.UNLICENSED_COUNT
-FROM MSTeamsInstallationDetails ID
-INNER JOIN MSTeamsSubscriptionDetails SD
+FROM dbo.vw_LegacyInstallation ID
+INNER JOIN dbo.vw_LegacySubscription SD
     ON SD.ID = ID.SubscriptionDetailsId
 CROSS APPLY
 (
     SELECT
         SUM(CASE WHEN TU.hasLicense = 1 THEN 1 ELSE 0 END) AS LICENSED_USERS,
         SUM(CASE WHEN TU.hasLicense = 0 OR TU.hasLicense IS NULL THEN 1 ELSE 0 END) AS UNLICENSED_COUNT
-    FROM MSTeamsTeamsUsers TU
+    FROM dbo.vw_LegacyTeamsUser TU
     WHERE TU.TEAM_ID IN
     (
         SELECT DISTINCT TEAM_ID
-        FROM MSTeamsInstallationDetails
+        FROM dbo.vw_LegacyInstallation
         WHERE user_obj_id = ID.user_obj_id
     )
 ) C
@@ -7938,9 +7938,9 @@ WHERE ID.user_obj_id = @userAadObjId;
             SD.TenantId,
             SD.isAfterExpiryMessageSent,
             DATEDIFF(day, CAST(GETDATE() AS date), CAST(SD.ExpiryDate AS date)) AS DAYS_REMAINING,
-            (SELECT COUNT(id) FROM MSTeamsTeamsUsers WHERE team_id = ID.TEAM_ID) AS MEMBER_COUNT
-          FROM MSTeamsInstallationDetails ID
-          INNER JOIN MSTeamsSubscriptionDetails SD
+            (SELECT COUNT(id) FROM dbo.vw_LegacyTeamsUser WHERE team_id = ID.TEAM_ID) AS MEMBER_COUNT
+          FROM dbo.vw_LegacyInstallation ID
+          INNER JOIN dbo.vw_LegacySubscription SD
             ON ID.SubscriptionDetailsId = SD.ID
           WHERE ID.TEAM_ID = @teamId
             AND ID.uninstallation_date IS NULL;
@@ -7954,11 +7954,11 @@ WHERE ID.user_obj_id = @userAadObjId;
             SD.TenantId,
             SD.isAfterExpiryMessageSent,
             DATEDIFF(day, CAST(GETDATE() AS date), CAST(SD.ExpiryDate AS date)) AS DAYS_REMAINING,
-            (SELECT COUNT(id) FROM MSTeamsTeamsUsers WHERE team_id = ID.TEAM_ID) AS MEMBER_COUNT
-          FROM MSTeamsTeamsUsers TU
-          INNER JOIN MSTeamsInstallationDetails ID
+            (SELECT COUNT(id) FROM dbo.vw_LegacyTeamsUser WHERE team_id = ID.TEAM_ID) AS MEMBER_COUNT
+          FROM dbo.vw_LegacyTeamsUser TU
+          INNER JOIN dbo.vw_LegacyInstallation ID
             ON TU.TEAM_ID = ID.TEAM_ID
-          INNER JOIN MSTeamsSubscriptionDetails SD
+          INNER JOIN dbo.vw_LegacySubscription SD
             ON ID.SubscriptionDetailsId = SD.ID
           WHERE TU.user_aadobject_id = @userAadObjId
             AND ID.uninstallation_date IS NULL
@@ -8016,16 +8016,16 @@ WHERE ID.user_obj_id = @userAadObjId;
             SD.*,
             U.TOTAL_USERS,
             U.LICENSED_USERS
-        FROM MSTeamsInstallationDetails ID
-        INNER JOIN MSTeamsSubscriptionDetails SD 
+        FROM dbo.vw_LegacyInstallation ID
+        INNER JOIN dbo.vw_LegacySubscription SD 
             ON ID.SubscriptionDetailsId = SD.ID
         LEFT JOIN (
             SELECT 
                 ID2.user_tenant_id,
                 COUNT(TU.USER_ID) AS TOTAL_USERS,
                 SUM(CASE WHEN TU.hasLicense = 1 THEN 1 ELSE 0 END) AS LICENSED_USERS
-            FROM MSTeamsInstallationDetails ID2
-            LEFT JOIN MSTeamsTeamsUsers TU 
+            FROM dbo.vw_LegacyInstallation ID2
+            LEFT JOIN dbo.vw_LegacyTeamsUser TU 
                 ON TU.TEAM_ID = ID2.TEAM_ID
             GROUP BY ID2.user_tenant_id
         ) U 
@@ -8041,18 +8041,18 @@ WHERE ID.user_obj_id = @userAadObjId;
             SD.*,
             U.TOTAL_USERS,
             U.LICENSED_USERS
-        FROM MSTeamsTeamsUsers TU
-        INNER JOIN MSTeamsInstallationDetails ID 
+        FROM dbo.vw_LegacyTeamsUser TU
+        INNER JOIN dbo.vw_LegacyInstallation ID 
             ON TU.TEAM_ID = ID.TEAM_ID
-        INNER JOIN MSTeamsSubscriptionDetails SD 
+        INNER JOIN dbo.vw_LegacySubscription SD 
             ON ID.SubscriptionDetailsId = SD.ID
         LEFT JOIN (
             SELECT 
                 ID2.user_tenant_id,
                 COUNT(TU2.USER_ID) AS TOTAL_USERS,
                 SUM(CASE WHEN TU2.hasLicense = 1 THEN 1 ELSE 0 END) AS LICENSED_USERS
-            FROM MSTeamsInstallationDetails ID2
-            LEFT JOIN MSTeamsTeamsUsers TU2 
+            FROM dbo.vw_LegacyInstallation ID2
+            LEFT JOIN dbo.vw_LegacyTeamsUser TU2 
                 ON TU2.TEAM_ID = ID2.TEAM_ID
             GROUP BY ID2.user_tenant_id
         ) U 
@@ -8118,11 +8118,11 @@ WHERE ID.user_obj_id = @userAadObjId;
     ISNULL(UB.user_name, A.UPDATED_BY) AS UPDATED_BY_NAME,
     A.UPDATED_DATETIME
 FROM AUDIT_TRAIL A
-LEFT JOIN MSTeamsTeamsUsers UB 
+LEFT JOIN dbo.vw_LegacyTeamsUser UB 
     ON UB.user_aadobject_id = A.UPDATED_BY
 WHERE 
     A.ENTITY_ID = '${teamId}'
-    AND A.UPDATED_IN = 'MSTeamsInstallationDetails' and A.UPDATED_BY IS NOT NULL
+    AND A.UPDATED_IN = 'dbo.vw_LegacyInstallation' and A.UPDATED_BY IS NOT NULL
 ORDER BY 
     A.UPDATED_DATETIME DESC;
 

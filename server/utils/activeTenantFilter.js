@@ -12,15 +12,15 @@ const ACTIVE_SUBSCRIPTION_SQL = `NOT (asd.SubscriptionType IN (2, 3)
              AND GETDATE() > asd.ExpiryDate)`;
 
 const activeTeamSql = (teamIdColumn) => `EXISTS (
-    SELECT 1 FROM MSTeamsInstallationDetails aid
-    LEFT JOIN MSTeamsSubscriptionDetails asd ON asd.ID = aid.SubscriptionDetailsId
+    SELECT 1 FROM dbo.vw_LegacyInstallation aid
+    LEFT JOIN dbo.vw_LegacySubscription asd ON asd.ID = aid.SubscriptionDetailsId
     WHERE aid.team_id = ${teamIdColumn}
       AND aid.uninstallation_date IS NULL
       AND ${ACTIVE_SUBSCRIPTION_SQL})`;
 
 const activeTenantSql = (tenantIdColumn) => `EXISTS (
-    SELECT 1 FROM MSTeamsInstallationDetails aid
-    LEFT JOIN MSTeamsSubscriptionDetails asd ON asd.ID = aid.SubscriptionDetailsId
+    SELECT 1 FROM dbo.vw_LegacyInstallation aid
+    LEFT JOIN dbo.vw_LegacySubscription asd ON asd.ID = aid.SubscriptionDetailsId
     WHERE aid.user_tenant_id = ${tenantIdColumn}
       AND aid.uninstallation_date IS NULL
       AND ${ACTIVE_SUBSCRIPTION_SQL})`;

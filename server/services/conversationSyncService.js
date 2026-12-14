@@ -18,8 +18,8 @@ const ELIGIBLE_TEAMS_SQL = `
     i.team_id,
     i.user_tenant_id,
     i.serviceUrl
-  FROM MSTeamsInstallationDetails i
-  INNER JOIN MSTeamsSubscriptionDetails sd
+  FROM dbo.vw_LegacyInstallation i
+  INNER JOIN dbo.vw_LegacySubscription sd
     ON sd.ID = i.SubscriptionDetailsId
   WHERE i.uninstallation_date IS NULL
     AND ISNULL(i.team_id, '') <> ''
@@ -201,7 +201,7 @@ async function loadExistingConversationIds(tenantId, teams) {
 
   const result = await request.query(`
     SELECT team_id, user_aadobject_id, conversationId
-    FROM MSTeamsTeamsUsers
+    FROM dbo.vw_LegacyTeamsUser
     WHERE tenantid = @tenantId
       AND team_id IN (${teamParams.join(", ")})
       AND conversationId IS NOT NULL

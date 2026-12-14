@@ -364,7 +364,7 @@ async function getConfiguredWeatherAlertLocations(tenantId, mode) {
         )
       ORDER BY State
     ) ci
-    WHERE LC.TENENT_ID = @tenantId
+    WHERE LC.TenantId = @tenantId
       ${office365Filter}
       AND (
         (LC.COUNTRY IS NOT NULL AND LTRIM(RTRIM(LC.COUNTRY)) <> '')

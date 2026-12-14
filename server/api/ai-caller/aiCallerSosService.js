@@ -1,5 +1,5 @@
 /**
- * AICaller SOS query — MSTeamsAssistance only.
+ * AICaller SOS query — vw_LegacyAssistance only.
  * Additive surface for Org Safety Assistant; does not call or change tab/SOS handlers.
  */
 const sql = require("mssql");
@@ -50,7 +50,7 @@ function appendSosFilters(req, { teamId, sinceDays, statusFilter, city }) {
   req.input("sinceDays", sql.Int, sinceDays);
 
   let where = `
-    WHERE LTRIM(RTRIM(ISNULL(a.team_ids, ''))) = @teamId
+    WHERE a.TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId)
       AND TRY_CONVERT(datetime, a.requested_date) IS NOT NULL
       AND TRY_CONVERT(datetime, a.requested_date) >= DATEADD(day, -@sinceDays, GETUTCDATE())
   `;
@@ -106,7 +106,7 @@ async function getSosEvents({ teamId, status, city, location, sinceDays }) {
         NULLIF(LTRIM(RTRIM(a.comments)), '') AS comments,
         (
           SELECT TOP 1 tu.user_name
-          FROM dbo.MSTeamsTeamsUsers tu
+          FROM dbo.vw_LegacyTeamsUser tu
           WHERE tu.user_aadobject_id = a.FIRST_RESPONDER
             AND LTRIM(RTRIM(ISNULL(tu.user_name, ''))) <> ''
         ) AS firstResponderName,
@@ -114,7 +114,7 @@ async function getSosEvents({ teamId, status, city, location, sinceDays }) {
         TRY_CONVERT(datetime, a.closed_at) AS closedAt,
         (
           SELECT TOP 1 tu.user_name
-          FROM dbo.MSTeamsTeamsUsers tu
+          FROM dbo.vw_LegacyTeamsUser tu
           WHERE tu.user_aadobject_id = a.closed_by_user
             AND LTRIM(RTRIM(ISNULL(tu.user_name, ''))) <> ''
         ) AS closedByName,
@@ -128,10 +128,9 @@ async function getSosEvents({ teamId, status, city, location, sinceDays }) {
           )
           ELSE NULL
         END AS responseTimeMinutes
-      FROM dbo.MSTeamsAssistance a
-      LEFT JOIN dbo.MSTeamsTeamsUsers u
-        ON u.user_id = a.user_id
-       AND u.team_id = a.team_ids
+      FROM dbo.vw_LegacyAssistance a
+      OUTER APPLY (SELECT TOP 1 x.* FROM dbo.vw_LegacyTeamsUser x
+                   WHERE x.user_id = a.user_id AND x.tenantid = a.TenantId ORDER BY x.team_id) u
       ${where}
       ORDER BY TRY_CONVERT(datetime, a.requested_date) DESC, a.id DESC
     `;
@@ -226,10 +225,9 @@ async function getSosStats({ teamId, city, location, sinceDays }) {
           )
           ELSE NULL
         END AS responseTimeMinutes
-      FROM dbo.MSTeamsAssistance a
-      LEFT JOIN dbo.MSTeamsTeamsUsers u
-        ON u.user_id = a.user_id
-       AND u.team_id = a.team_ids
+      FROM dbo.vw_LegacyAssistance a
+      OUTER APPLY (SELECT TOP 1 x.* FROM dbo.vw_LegacyTeamsUser x
+                   WHERE x.user_id = a.user_id AND x.tenantid = a.TenantId ORDER BY x.team_id) u
       ${where}
     `;
 
@@ -437,7 +435,7 @@ async function sendSosViaExistingApis({ userAadObjId, userName, teamId, message 
 
 /**
  * Close an SOS / need-assistance record for the mapped Teams team.
- * Updates MSTeamsAssistance only (does not send Teams cards).
+ * Updates vw_LegacyAssistance only (does not send Teams cards).
  */
 async function closeSos({ teamId, sosId, closedByUserAad, closedByUserName }) {
   const id = Number(sosId);
@@ -459,9 +457,9 @@ async function closeSos({ teamId, sosId, closedByUserAad, closedByUserName }) {
         SELECT TOP 1
           a.id AS sosId,
           ISNULL(NULLIF(LTRIM(RTRIM(a.status)), ''), 'Open') AS status
-        FROM dbo.MSTeamsAssistance a
+        FROM dbo.vw_LegacyAssistance a
         WHERE a.id = @sosId
-          AND LTRIM(RTRIM(ISNULL(a.team_ids, ''))) = @teamId
+          AND a.TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId)
       `);
     const row = existing.recordset?.[0];
     if (!row) {
@@ -485,12 +483,12 @@ async function closeSos({ teamId, sosId, closedByUserAad, closedByUserName }) {
       .input("closedBy", sql.NVarChar(256), closerAad)
       .input("closedAt", sql.DateTime, closedAt)
       .query(`
-        UPDATE dbo.MSTeamsAssistance
+        UPDATE dbo.vw_LegacyAssistance
         SET status = 'Closed',
             closed_by_user = @closedBy,
             closed_at = @closedAt
         WHERE id = @sosId
-          AND LTRIM(RTRIM(ISNULL(team_ids, ''))) = @teamId
+          AND TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = @teamId)
       `);
 
     return {

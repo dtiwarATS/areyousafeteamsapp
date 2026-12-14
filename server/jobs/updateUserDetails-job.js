@@ -11,7 +11,7 @@ const TEAM_CONCURRENCY = Number(process.env.UPDATE_USER_DETAILS_CONCURRENCY) || 
   const outcome = await runGuardedJob("updateUserDetails", async () => {
     const teamsQuery = `
       SELECT team_id
-      FROM MSTeamsInstallationDetails i
+      FROM dbo.vw_LegacyInstallation i
       WHERE IS_APP_PERMISSION_GRANTED =1 and IS_APP_PERMISSION_GRANTED != '' and team_id != ''
         AND ${activeTeamSql("i.team_id")}
     `;

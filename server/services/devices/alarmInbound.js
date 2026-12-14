@@ -95,7 +95,7 @@ const startSystemSos = async (group, alert) => {
   try {
     const sql = require("mssql");
     await require("../../db").executeWithRetry(
-      "UPDATE MSTeamsAssistance SET comments = @c WHERE id = @id",
+      "UPDATE vw_LegacyAssistance SET comments = @c WHERE id = @id",
       { c: { type: sql.NVarChar(sql.MAX), value: requester.ALERT_TEXT }, id: { type: sql.Int, value: sosId } },
       { retries: 1, label: "alarmInbound.comments" },
     );
