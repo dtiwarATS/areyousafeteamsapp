@@ -1521,7 +1521,10 @@ const handlerForSafetyBotTab = (app) => {
     const hit = dashboardLookupCache.get(key);
     if (hit && hit.expires > now) return hit.promise;
     const promise = Promise.resolve().then(load);
-    dashboardLookupCache.set(key, { promise, expires: now + DASHBOARD_LOOKUP_TTL_MS });
+    dashboardLookupCache.set(key, {
+      promise,
+      expires: now + DASHBOARD_LOOKUP_TTL_MS,
+    });
     promise.catch(() => dashboardLookupCache.delete(key));
     if (dashboardLookupCache.size > 5000) {
       for (const [k, v] of dashboardLookupCache) {
@@ -1538,13 +1541,15 @@ const handlerForSafetyBotTab = (app) => {
         ? req.query.teamId
         : null;
     const sendError = () => {
-      if (!res.headersSent) res.status(500).send({ error: "Error: Please try again" });
+      if (!res.headersSent)
+        res.status(500).send({ error: "Error: Please try again" });
     };
     try {
       let isAdmin = false;
       const tabObj = new tab.AreYouSafeTab(userObjId);
-      const teamInfo = await cachedDashboardLookup(`teamInfo|${userObjId}`, () =>
-        incidentService.getUserTeamInfo(userObjId),
+      const teamInfo = await cachedDashboardLookup(
+        `teamInfo|${userObjId}`,
+        () => incidentService.getUserTeamInfo(userObjId),
       );
       cachedDashboardLookup(`admin|${userObjId}|${teamId}`, () =>
         dbOperation.verifyAdminUserForDashboardTab(req.query.userId, teamId),
@@ -2929,7 +2934,9 @@ const handlerForSafetyBotTab = (app) => {
       let closedByUser = closedByUserData[0];
       // An Alarms & Sensors SOS has no person to tell it was closed.
       if (
-        require("./utils/systemSos").isSystemRequester(requestedUser?.user_id) ||
+        require("./utils/systemSos").isSystemRequester(
+          requestedUser?.user_id,
+        ) ||
         require("./utils/systemSos").isSystemRequester(userAadObjId)
       ) {
         return;
@@ -6085,6 +6092,92 @@ const handlerForSafetyBotTab = (app) => {
     }
   });
 
+  app.post("/areyousafetabhandler/getDetailReportData", async (req, res) => {
+    try {
+      const rawIds = Array.isArray(req.body?.incIds) ? req.body.incIds : [];
+      const userAadObjId = req.body?.userAadObjId || "";
+      const incIds = Array.from(
+        new Set(
+          rawIds
+            .map((id) => parseInt(id, 10))
+            .filter((id) => Number.isInteger(id) && id > 0),
+        ),
+      );
+
+      if (!userAadObjId) {
+        return res.status(400).json({ error: "Missing required parameters" });
+      }
+      if (incIds.length === 0) {
+        return res.json({ incidentMetaById: {}, activityLogsById: {} });
+      }
+
+      const pool = await poolPromise;
+      const incidentMetaById = {};
+      const activityLogsById = {};
+      for (const id of incIds) {
+        activityLogsById[String(id)] = [];
+      }
+
+      // Chunk in batches of 500 to stay well under SQL Server's 2100-parameter limit.
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < incIds.length; i += CHUNK_SIZE) {
+        const chunk = incIds.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map((_, idx) => `@id${idx}`).join(", ");
+
+        const metaReq = pool.request();
+        const logReq = pool.request();
+        chunk.forEach((id, idx) => {
+          metaReq.input(`id${idx}`, sql.Int, id);
+          logReq.input(`id${idx}`, sql.Int, id);
+        });
+
+        const [metaRes, logRes] = await Promise.all([
+          metaReq.query(`
+            SELECT
+              id,
+              inc_name AS incTitle,
+              CREATED_BY_NAME AS incCreatedByName,
+              GUIDANCE AS guidance,
+              additionalInfo,
+              travelUpdate,
+              contactInfo,
+              situation
+            FROM MSTeamsIncidents WITH (NOLOCK)
+            WHERE id IN (${placeholders})
+          `),
+          logReq.query(`
+            SELECT *
+            FROM vw_MessageActivityLogWithUser
+            WHERE IncidentId IN (${placeholders})
+            ORDER BY IncidentId, MessageSendDateTime DESC
+          `),
+        ]);
+
+        for (const row of metaRes?.recordset || []) {
+          incidentMetaById[String(row.id)] = row;
+        }
+        for (const row of logRes?.recordset || []) {
+          const key = String(row.IncidentId ?? row.incidentId ?? "");
+          if (!key) continue;
+          if (!activityLogsById[key]) activityLogsById[key] = [];
+          activityLogsById[key].push(row);
+        }
+      }
+
+      res.json({ incidentMetaById, activityLogsById });
+    } catch (error) {
+      console.error("Error fetching detail report data:", error);
+      processSafetyBotError(
+        error,
+        "",
+        "",
+        req.body?.userAadObjId || "",
+        "Error in /areyousafetabhandler/getDetailReportData",
+      );
+      res.status(500).json({ error: "Failed to fetch detail report data" });
+    }
+  });
+
   app.get("/areyousafetabhandler/getHistory", async (req, res) => {
     try {
       const { incidentId } = req.query;
@@ -8100,12 +8193,8 @@ WHERE ID.user_obj_id = @userAadObjId;
       const pool = await poolPromise;
       const sql = require("mssql");
 
-      let query = "";
-
-      // ✅ CASE 2: USER_AAD_OBJ_ID
-
-      query = `
-       SELECT DISTINCT
+      const query = `
+          SELECT DISTINCT
     A.AUDIT_TRAIL_ID,
     A.UPDATED_IN,
     A.ENTITY_ID,
@@ -8125,15 +8214,10 @@ WHERE
     AND A.UPDATED_IN = 'MSTeamsInstallationDetails' and A.UPDATED_BY IS NOT NULL
 ORDER BY 
     A.UPDATED_DATETIME DESC;
-
-
       `;
 
       const request = pool.request();
-
-      if (teamId) {
-        request.input("teamId", sql.NVarChar, teamId);
-      }
+      request.input("teamId", sql.NVarChar, String(teamId));
 
       const result = await request.query(query);
 
@@ -8147,9 +8231,9 @@ ORDER BY
         teamId,
         "",
         userAadObjId,
-        "error in /areyousafetabhandler/getSubscription",
+        "error in /areyousafetabhandler/GetAuditTrail",
       );
-      res.status(500).json({ error: "Error fetching subscription data" });
+      res.status(500).json({ error: "Error fetching audit trail data" });
     }
   });
 
