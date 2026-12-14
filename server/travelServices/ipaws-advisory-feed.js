@@ -191,6 +191,8 @@ function parseCapAlert(block) {
   const description = textBetween(infoBlock, "description");
   const instruction = textBetween(infoBlock, "instruction");
   const identifier = textBetween(block, "identifier");
+  const status = textBetween(block, "status");
+  const msgType = textBetween(block, "msgType");
   const sent = textBetween(block, "sent");
   const expires = textBetween(infoBlock, "expires");
   const onset = textBetween(infoBlock, "onset");
@@ -205,6 +207,8 @@ function parseCapAlert(block) {
 
   return {
     id: identifier || `${event}-${sent}`,
+    status: status || null,
+    msgType: msgType || null,
     title: headline || event || "IPAWS Alert",
     event,
     level: severity ? `Severity: ${severity}` : `Level ${levelNumber}`,
@@ -242,6 +246,37 @@ function isMetWeatherAlert(alert) {
       ? alert.categories
       : [alert?.category].filter(Boolean);
   return cats.some((c) => String(c).trim().toLowerCase() === "met");
+}
+
+const TEST_ALERT_RE =
+  /\btest\s+message\b|\brequired\s+(weekly|monthly)\s+test\b|\bthis\s+is\s+(only\s+)?a\s+test\b|\bexercise\s+message\b/i;
+
+/**
+ * Exclude non-Actual CAP alerts (Test/Exercise/System/Draft), Cancel/Error
+ * messages, explicit test headlines/events, and expired alerts.
+ * @param {object} alert
+ * @param {number} [nowMs]
+ */
+function isInactiveOrTestCapAlert(alert, nowMs = Date.now()) {
+  if (!alert || typeof alert !== "object") return true;
+  const status = String(alert.status || "")
+    .trim()
+    .toLowerCase();
+  if (status && status !== "actual") return true;
+
+  const msgType = String(alert.msgType || "")
+    .trim()
+    .toLowerCase();
+  if (msgType === "cancel" || msgType === "error") return true;
+
+  const text = `${alert.title || ""} ${alert.event || ""} ${alert.summary || ""}`;
+  if (TEST_ALERT_RE.test(text)) return true;
+
+  if (alert.expires) {
+    const expMs = Date.parse(String(alert.expires));
+    if (Number.isFinite(expMs) && expMs <= nowMs) return true;
+  }
+  return false;
 }
 
 /**
@@ -344,6 +379,9 @@ function parseRecentAlertsFromXml(xml) {
         skippedMet++;
         continue;
       }
+      if (isInactiveOrTestCapAlert(alert)) {
+        continue;
+      }
       alerts.push(alert);
     } catch (parseErr) {
       parseErrors++;
@@ -398,8 +436,10 @@ function getIpawsAlertsForLocationFromAlerts(alerts, loc) {
   if (!city) return [];
 
   const list = Array.isArray(alerts) ? alerts : [];
+  const nowMs = Date.now();
   return list.filter((alert) => {
     if (isMetWeatherAlert(alert)) return false;
+    if (isInactiveOrTestCapAlert(alert, nowMs)) return false;
     return alertMatchesLocation(alert, loc);
   });
 }
@@ -543,4 +583,5 @@ module.exports = {
   alertMatchesLocation,
   fetchRecentCapXml,
   isMetWeatherAlert,
+  isInactiveOrTestCapAlert,
 };

@@ -1724,42 +1724,106 @@ async function getTravelAdvisoryByTeamData(teamId, tenantId, AdvisoryType) {
       // ignore invalid JSON
     }
   }
-  const advisories = rows.map((r) => {
-    const restrictions =
-      r.Restrictions != null
-        ? String(r.Restrictions)
-            .split(/\n/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
-    const recommendations =
-      r.Recommendations != null
-        ? String(r.Recommendations)
-            .split(/\n/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
-    const syncedAtIso = toSyncedAtIso(r.SyncedAtUtc);
-    return {
-      country: r.CountryName || "",
-      countryCode: (r.CountryCode || "").trim(),
-      level: r.Level || "",
-      levelNumber: r.LevelNumber != null ? r.LevelNumber : undefined,
-      title: r.Title != null ? r.Title : undefined,
-      summary: r.Summary != null ? r.Summary : undefined,
-      pubDate: r.PublishedDate != null ? r.PublishedDate : undefined,
-      link: r.Link != null ? r.Link : undefined,
-      description: r.Description != null ? r.Description : undefined,
-      lastUpdated: r.LastUpdatedAtUtc != null ? r.LastUpdatedAtUtc : undefined,
-      syncedAt: syncedAtIso,
-      restrictions: restrictions.length ? restrictions : undefined,
-      recommendations: recommendations.length ? recommendations : undefined,
-      id: r.Id != null ? String(r.Id) : undefined,
-      AdvisoryType: r.AdvisoryType ?? null,
-      ApiResponseJson: r.ApiResponseJson ?? "",
-      LocationKey: r.LocationKey != null ? String(r.LocationKey) : null,
-    };
-  });
+  const nowMs = Date.now();
+  const isIpawsItemInactiveOrTest = (item) => {
+    if (!item || typeof item !== "object") return false;
+    const status = String(item.status || "")
+      .trim()
+      .toLowerCase();
+    if (status && status !== "actual") return true;
+    const msgType = String(item.msgType || "")
+      .trim()
+      .toLowerCase();
+    if (msgType === "cancel" || msgType === "error") return true;
+    const text = `${item.title || ""} ${item.event || ""} ${item.summary || ""}`;
+    if (
+      /\btest\s+message\b|\brequired\s+(weekly|monthly)\s+test\b|\bthis\s+is\s+(only\s+)?a\s+test\b|\bexercise\s+message\b/i.test(
+        text,
+      )
+    ) {
+      return true;
+    }
+    if (item.expires) {
+      const expMs = Date.parse(String(item.expires));
+      if (Number.isFinite(expMs) && expMs <= nowMs) return true;
+    }
+    return false;
+  };
+
+  const advisories = rows
+    .map((r) => {
+      const restrictions =
+        r.Restrictions != null
+          ? String(r.Restrictions)
+              .split(/\n/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const recommendations =
+        r.Recommendations != null
+          ? String(r.Recommendations)
+              .split(/\n/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const syncedAtIso = toSyncedAtIso(r.SyncedAtUtc);
+      let rawApiJson = r.ApiResponseJson ?? "";
+      const locKey = r.LocationKey != null ? String(r.LocationKey) : null;
+      const isTravelType =
+        String(AdvisoryType || "")
+          .trim()
+          .toLowerCase() === "travel";
+      const codeUpper = String(r.CountryCode || "")
+        .trim()
+        .toUpperCase();
+      if (
+        isTravelType &&
+        locKey &&
+        (codeUpper === "US" || codeUpper === "USA" || codeUpper === "UNITED STATES")
+      ) {
+        if (
+          /\btest\s+message\b|\brequired\s+(weekly|monthly)\s+test\b|\bthis\s+is\s+(only\s+)?a\s+test\b|\bno\s+active\s+ipaws\s+alerts\b/i.test(
+            String(r.Title || ""),
+          )
+        ) {
+          return null;
+        }
+        if (typeof rawApiJson === "string" && rawApiJson.trim().startsWith("[")) {
+          try {
+            const parsed = JSON.parse(rawApiJson);
+            if (Array.isArray(parsed)) {
+              const activeItems = parsed.filter(
+                (item) => !isIpawsItemInactiveOrTest(item),
+              );
+              if (activeItems.length === 0) return null;
+              rawApiJson = JSON.stringify(activeItems);
+            }
+          } catch {
+            // keep raw JSON if malformed
+          }
+        }
+      }
+      return {
+        country: r.CountryName || "",
+        countryCode: (r.CountryCode || "").trim(),
+        level: r.Level || "",
+        levelNumber: r.LevelNumber != null ? r.LevelNumber : undefined,
+        title: r.Title != null ? r.Title : undefined,
+        summary: r.Summary != null ? r.Summary : undefined,
+        pubDate: r.PublishedDate != null ? r.PublishedDate : undefined,
+        link: r.Link != null ? r.Link : undefined,
+        description: r.Description != null ? r.Description : undefined,
+        lastUpdated: r.LastUpdatedAtUtc != null ? r.LastUpdatedAtUtc : undefined,
+        syncedAt: syncedAtIso,
+        restrictions: restrictions.length ? restrictions : undefined,
+        recommendations: recommendations.length ? recommendations : undefined,
+        id: r.Id != null ? String(r.Id) : undefined,
+        AdvisoryType: r.AdvisoryType ?? null,
+        ApiResponseJson: rawApiJson,
+        LocationKey: locKey,
+      };
+    })
+    .filter(Boolean);
 
   let lastSyncedAt = toSyncedAtIso(
     lastSyncResult?.recordset && lastSyncResult.recordset[0]

@@ -6194,6 +6194,7 @@ SELECT
     AST.requested_date,
     AST.closed_at,
     AST.closed_by_user,
+    CTU.user_name AS closed_by_user_name,
     AST.FIRST_RESPONDER_RESPONDED_AT,
     AST.FIRST_RESPONDER,
     AST.comments,
@@ -6208,6 +6209,9 @@ LEFT JOIN [dbo].[MSTeamsAssistance] AST
  
 LEFT JOIN [dbo].[MSTeamsTeamsUsers] TU
     ON TU.user_aadobject_id = ACL.UserId
+
+LEFT JOIN [dbo].[MSTeamsTeamsUsers] CTU
+    ON CTU.user_aadobject_id = AST.closed_by_user
  
 WHERE
     TRY_CAST(@IncidentIdParam AS INT) IS NOT NULL
@@ -6221,7 +6225,44 @@ ORDER BY ACL.EventDateTime DESC;
         .input("incidentId", sql.Int, parsedIncidentId)
         .query(query);
 
-      res.json(result.recordset || []);
+      const rows = result.recordset || [];
+      if (rows.length > 0) {
+        return res.json(rows);
+      }
+
+      // Fall back to the SOS row itself when no MessageActivityLog rows exist so the dialog
+      // receives open/closed metadata immediately instead of falling back to getSOSLog.
+      const sosQuery = `
+SELECT TOP 1
+    AST.id,
+    AST.requested_date,
+    AST.closed_at,
+    AST.closed_by_user,
+    CTU.user_name AS closed_by_user_name,
+    AST.FIRST_RESPONDER_RESPONDED_AT,
+    AST.FIRST_RESPONDER,
+    AST.comments,
+    AST.comment_date,
+    AST.status
+FROM [dbo].[MSTeamsAssistance] AST
+OUTER APPLY (
+    SELECT TOP 1 u.user_name
+    FROM [dbo].[MSTeamsTeamsUsers] u
+    WHERE u.user_aadobject_id = AST.closed_by_user
+      AND u.user_name IS NOT NULL
+      AND u.user_name <> ''
+) CTU
+WHERE AST.id = @incidentId;
+`;
+      const sosResult = await pool
+        .request()
+        .input("incidentId", sql.Int, parsedIncidentId)
+        .query(sosQuery);
+
+      res.json({
+        Logs: [],
+        SosRecord: sosResult.recordset?.[0] || null,
+      });
     } catch (error) {
       console.error("Error fetching History:", error);
       processSafetyBotError(
@@ -6238,17 +6279,20 @@ ORDER BY ACL.EventDateTime DESC;
   app.get("/areyousafetabhandler/getSOSLog", async (req, res) => {
     const userAadObjId = req.query.userAadObjId;
     const teamId = req.query.teamId;
+    const incidentId = req.query.incidentId;
 
     console.log(
       "getSOSLog called with teamId:",
       teamId,
       "userAadObjId:",
       userAadObjId,
+      "incidentId:",
+      incidentId,
     );
 
     try {
       incidentService
-        .getAllUserAssistanceData(userAadObjId, teamId)
+        .getAllUserAssistanceData(userAadObjId, teamId, incidentId)
         .then((sosData) => {
           console.log("SOSLog data retrieved successfully");
           res.send(sosData);

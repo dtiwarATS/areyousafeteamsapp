@@ -610,8 +610,13 @@ const getAssistanceData = async (aadObjuserId) => {
   }
 };
 
-const getAllUserAssistanceData = async (userid, teamid) => {
+const getAllUserAssistanceData = async (userid, teamid, incidentId = null) => {
   try {
+    const parsedIncidentId =
+      incidentId != null && incidentId !== "" ? parseInt(incidentId, 10) : NaN;
+    const incidentFilterA = Number.isFinite(parsedIncidentId)
+      ? ` AND a.id = ${parsedIncidentId}`
+      : "";
     let selectQuery = "";
     if (teamid && teamid != null && teamid != "null" && teamid != "NULL") {
       selectQuery = `
@@ -702,6 +707,7 @@ WHERE (
         OR (sg.alarm_name IS NOT NULL
             AND ',' + REPLACE(a.team_ids, ' ', '') + ',' LIKE '%,${teamid},%')
       )
+  ${incidentFilterA}
   AND LTRIM(RTRIM(ISNULL(COALESCE(u.user_name, sg.alarm_name), ''))) <> ''
 ORDER BY Real_requested_date DESC, u.user_name;
 
@@ -718,6 +724,7 @@ ORDER BY Real_requested_date DESC, u.user_name;
             ELSE TRY_CONVERT(datetime2, a.requested_date)
         END AS sort_dt
     FROM dbo.MSTeamsAssistance a
+    WHERE 1=1 ${incidentFilterA}
 ),
 B AS (
     SELECT
@@ -1855,7 +1862,7 @@ const saveIncResponseSelectedUsers = async (
             userName = usrObj.title;
           }
         }
-        query += `insert into MSTeamsIncResponseSelectedUsers(inc_id, user_id, user_name) values(${incId}, '${userId}', '${userName.replace(
+        query += `insert into MSTeamsIncResponseSelectedUsers(inc_id, user_id, user_name) values(${incId}, '${userId}', N'${userName.replace(
           /'/g,
           "''",
         )}');`;
@@ -1911,10 +1918,10 @@ const saveIncResponseSelectedTeams = async (
             channelName = teamObj.channelName;
           }
         }
-        query += `insert into MSTeamsIncResponseSelectedTeams(incId, teamId, teamName, channelId, channelName) values(${incId}, '${teamId}', '${teamName.replace(
+        query += `insert into MSTeamsIncResponseSelectedTeams(incId, teamId, teamName, channelId, channelName) values(${incId}, '${teamId}', N'${teamName.replace(
           /'/g,
           "''",
-        )}', '${channelId}', '${channelName.replace(/'/g, "''")}');`;
+        )}', '${channelId}', N'${channelName.replace(/'/g, "''")}');`;
       }
       //console.log("insert query => ", query);
       if (query != "") {
@@ -3489,31 +3496,31 @@ const saveSOSResponder = async (teamId, rowsToSave) => {
     rows.map((row) => {
       if (row.department) {
         sql += `
-        IF NOT EXISTS (SELECT * FROM MSTeamsSOSResponder WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = '${row.department?.replace(
+        IF NOT EXISTS (SELECT * FROM MSTeamsSOSResponder WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = N'${row.department?.replace(
           /'/g,
           "''",
         )}')
         BEGIN
-        Insert into MSTeamsSOSResponder (TEAM_ID, DEPARTMENT, RESPONDER) VALUES ('${teamId}', '${row.department?.replace(
+        Insert into MSTeamsSOSResponder (TEAM_ID, DEPARTMENT, RESPONDER) VALUES ('${teamId}', N'${row.department?.replace(
           /'/g,
           "''",
-        )}', '${JSON.stringify(row.users).replace(/'/g, "''")}');
+        )}', N'${JSON.stringify(row.users).replace(/'/g, "''")}');
         END
         ELSE
         BEGIN
-        Update MSTeamsSOSResponder SET RESPONDER = '${JSON.stringify(
+        Update MSTeamsSOSResponder SET RESPONDER = N'${JSON.stringify(
           row.users,
         ).replace(
           /'/g,
           "''",
-        )}' WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = '${row.department?.replace(
+        )}' WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = N'${row.department?.replace(
           /'/g,
           "''",
         )}';
         END;`;
       } else if (row.city) {
         sql += `
-        IF NOT EXISTS (SELECT * FROM MSTeamsSOSResponder WHERE TEAM_ID = '${teamId}' AND CITY = '${row.city?.replace(
+        IF NOT EXISTS (SELECT * FROM MSTeamsSOSResponder WHERE TEAM_ID = '${teamId}' AND CITY = N'${row.city?.replace(
           /'/g,
           "''",
         )}')
@@ -3521,43 +3528,43 @@ const saveSOSResponder = async (teamId, rowsToSave) => {
         Insert into MSTeamsSOSResponder (TEAM_ID, ${
           row.country ? "COUNTRY," : ""
         } CITY, RESPONDER) VALUES ('${teamId}', ${
-          row.country ? "'" + row.country.replace(/'/g, "''") + "', " : ""
-        } '${row.city.replace(/'/g, "''")}', '${JSON.stringify(
+          row.country ? "N'" + row.country.replace(/'/g, "''") + "', " : ""
+        } N'${row.city.replace(/'/g, "''")}', N'${JSON.stringify(
           row.users,
         ).replace(/'/g, "''")}');
         END
         ELSE
         BEGIN
-        Update MSTeamsSOSResponder SET RESPONDER = '${JSON.stringify(
+        Update MSTeamsSOSResponder SET RESPONDER = N'${JSON.stringify(
           row.users,
         ).replace(
           /'/g,
           "''",
-        )}' WHERE TEAM_ID = '${teamId}' AND CITY = '${row.city?.replace(
+        )}' WHERE TEAM_ID = '${teamId}' AND CITY = N'${row.city?.replace(
           /'/g,
           "''",
         )}';
         END;`;
       } else if (row.country) {
         sql += `
-        IF NOT EXISTS (SELECT * FROM MSTeamsSOSResponder WHERE TEAM_ID = '${teamId}' AND COUNTRY = '${row.country?.replace(
+        IF NOT EXISTS (SELECT * FROM MSTeamsSOSResponder WHERE TEAM_ID = '${teamId}' AND COUNTRY = N'${row.country?.replace(
           /'/g,
           "''",
         )}')
         BEGIN
-        Insert into MSTeamsSOSResponder (TEAM_ID, COUNTRY, RESPONDER) VALUES ('${teamId}', '${row.country.replace(
+        Insert into MSTeamsSOSResponder (TEAM_ID, COUNTRY, RESPONDER) VALUES ('${teamId}', N'${row.country.replace(
           /'/g,
           "''",
-        )}', '${JSON.stringify(row.users).replace(/'/g, "''")}');
+        )}', N'${JSON.stringify(row.users).replace(/'/g, "''")}');
         END
         ELSE
         BEGIN
-        Update MSTeamsSOSResponder SET RESPONDER = '${JSON.stringify(
+        Update MSTeamsSOSResponder SET RESPONDER = N'${JSON.stringify(
           row.users,
         ).replace(
           /'/g,
           "''",
-        )}' WHERE TEAM_ID = '${teamId}' AND COUNTRY = '${row.country?.replace(
+        )}' WHERE TEAM_ID = '${teamId}' AND COUNTRY = N'${row.country?.replace(
           /'/g,
           "''",
         )}' AND CITY IS NULL;
@@ -3981,13 +3988,25 @@ const setLanguagePreference = async (
 const setDynamicLocation = async (userid, location, source) => {
   let result = null;
   try {
-    let qry = `update MSTeamsTeamsUsers set DYNAMIC_LOCATION = '${location}', LAST_UPDATED_BY = '${userid}' where user_aadobject_id='${userid}' `;
+    const locStr = location == null ? "" : String(location);
+    const inputs = {
+      location: { type: sql.NVarChar(500), value: locStr },
+      userid: { type: sql.NVarChar(256), value: String(userid || "") },
+    };
+    let qry = `update MSTeamsTeamsUsers set DYNAMIC_LOCATION = @location, LAST_UPDATED_BY = @userid where user_aadobject_id=@userid; `;
     if (source === "manual") {
-      var locationArr = location.split(", ");
-      qry += `update MSTeamsTeamsUsers set city = '${locationArr[0]}', country = '${locationArr[1]}', LAST_UPDATED_BY = '${userid}' where user_aadobject_id='${userid}'`;
+      const locationArr = locStr.split(", ");
+      inputs.city = {
+        type: sql.NVarChar(256),
+        value: locationArr[0] != null ? String(locationArr[0]) : "",
+      };
+      inputs.country = {
+        type: sql.NVarChar(256),
+        value: locationArr[1] != null ? String(locationArr[1]) : "",
+      };
+      qry += `update MSTeamsTeamsUsers set city = @city, country = @country, LAST_UPDATED_BY = @userid where user_aadobject_id=@userid;`;
     }
-    console.log({ qry });
-    await db.getDataFromDB(qry);
+    await db.executeWithRetry(qry, inputs, { label: "setDynamicLocation" });
     result = "success";
   } catch (err) {
     console.log(err);

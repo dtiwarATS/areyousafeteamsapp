@@ -387,7 +387,7 @@ const teamMemberInsertQuery = (teamId, m) => {
       N'${userName}',
       '${m.tenantId}',
       '${m.userRole}',
-      '${email}'
+      N'${email}'
     )) AS source (team_id, user_aadobject_id, user_id, user_name, tenantid, userRole, email)
     ON target.team_id = source.team_id
        AND target.user_aadobject_id = source.user_aadobject_id

@@ -109,7 +109,7 @@ const parseValue = (value) => {
   }
   if (Array.isArray(value)) {
     let str = value.join(",");
-    parsedValue = `'${str.replace(/'/g, "''")}'`;
+    parsedValue = `N'${str.replace(/'/g, "''")}'`;
   }
   if (typeof value === "string") {
     parsedValue = `N'${value.replace(/'/g, "''")}'`;

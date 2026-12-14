@@ -54,7 +54,18 @@ async function runIpawsSync() {
         matchAlerts,
         loc,
       );
-      if (!matched.length) continue;
+      if (!matched.length) {
+        // Clear any previously persisted expired/test IPAWS alert for this city.
+        await upsertSavedAdvisory(
+          row.TravelAdvisorySelectedCountriesId,
+          "US",
+          ipawsFeed.toTravelAdvisory([], loc),
+          jobRunAt,
+          "Travel",
+          row.LocationKey,
+        );
+        continue;
+      }
 
       const advisory = ipawsFeed.toTravelAdvisory(matched, loc);
       if (!advisory) continue;
