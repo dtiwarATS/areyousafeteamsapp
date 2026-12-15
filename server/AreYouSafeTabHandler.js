@@ -3912,10 +3912,13 @@ const handlerForSafetyBotTab = (app) => {
       const adminQuery = `SELECT u.user_id, u.user_name, u.user_aadobject_id, u.email, 
         d.serviceUrl, d.user_tenant_id, d.team_id
         FROM dbo.vw_LegacyTeamsUser u
-        LEFT JOIN dbo.vw_LegacyInstallation d ON u.team_id = d.team_id
-        WHERE u.user_aadobject_id = '${adminAadObjId}' 
-        AND d.serviceUrl IS NOT NULL AND d.user_tenant_id IS NOT NULL
-        AND d.uninstallation_date IS NULL`;
+        -- tenant model: the responder may be in no team; use the tenant's active settings row
+        CROSS APPLY (SELECT TOP 1 x.* FROM dbo.vw_LegacyInstallation x
+          WHERE x.user_tenant_id = u.tenantid AND ISNULL(x.TenantStatus, '') <> 'Uninstalled'
+          ORDER BY CASE WHEN x.team_id = u.team_id THEN 0 ELSE 1 END,
+                   CASE WHEN x.uninstallation_date IS NULL THEN 0 ELSE 1 END, x.team_name) d
+        WHERE u.user_aadobject_id = '${String(adminAadObjId).replace(/'/g, "''")}' 
+        AND d.serviceUrl IS NOT NULL AND d.user_tenant_id IS NOT NULL`;
       const adminResult = await db.getDataFromDB(adminQuery, adminAadObjId);
       const adminInfo =
         adminResult && adminResult.length > 0 ? adminResult[0] : null;

@@ -1994,7 +1994,15 @@ const getTeamIdByUserAadObjId = async (userAadObjId) => {
 const getUserInfo = async (teamId, useraadObjId) => {
   let result = null;
   try {
-    const sqlUserInfo = `SELECT TOP 1 
+    // Tenant model: incidents reach every user of the tenant, so the recipient may be in another
+    // team or none. Prefer the user's row in this team, else any row of theirs in the same tenant;
+    // settings are tenant-wide, so take the tenant's settings row (this team's when it has one).
+    const team = String(teamId ?? "").replace(/'/g, "''");
+    const aad = String(useraadObjId ?? "").replace(/'/g, "''");
+    const sqlUserInfo = `DECLARE @tid nvarchar(64);
+SELECT @tid = TenantId FROM dbo.Team WHERE TeamId = N'${team}';
+IF @tid IS NULL SELECT TOP 1 @tid = TenantId FROM dbo.TenantUser WHERE AadObjectId = N'${aad}' ORDER BY IsActive DESC, TenantUserId;
+SELECT TOP 1 
     tu.*, 
     inst.SHOW_SOS_BUTTON as ALLOW_USERS_TO_SEND_SOS_REQUEST,
     inst.user_name AS adminName,  
@@ -2003,8 +2011,12 @@ const getUserInfo = async (teamId, useraadObjId) => {
     s.SETTING_VALUE,
     s.DATETIME
 FROM vw_LegacyTeamsUser tu
-LEFT JOIN vw_LegacyInstallation inst 
-    ON inst.team_id = tu.team_id
+OUTER APPLY (
+    SELECT TOP 1 x.* FROM vw_LegacyInstallation x
+    WHERE x.user_tenant_id = tu.tenantid
+    ORDER BY CASE WHEN x.team_id = N'${team}' THEN 0 ELSE 1 END,
+             CASE WHEN x.uninstallation_date IS NULL THEN 0 ELSE 1 END, x.team_name
+) inst
 
 OUTER APPLY (
     SELECT TOP 1 *
@@ -2014,7 +2026,8 @@ OUTER APPLY (
     ORDER BY s.DATETIME DESC
 ) s
 
-where tu.team_id = '${teamId}' and tu.user_aadobject_id = '${useraadObjId}'`;
+where tu.tenantid = @tid and tu.user_aadobject_id = N'${aad}'
+ORDER BY CASE WHEN tu.team_id = N'${team}' THEN 0 ELSE 1 END, tu.team_id`;
     result = await db.getDataFromDB(sqlUserInfo, useraadObjId);
   } catch (err) {
     console.log(err);
