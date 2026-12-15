@@ -17,7 +17,6 @@ async function getActiveDeviceByFingerprint(fingerprint) {
         device_id,
         user_aadobject_id,
         tenant_id,
-        team_id,
         machine_name,
         os_version,
         agent_version,
@@ -63,7 +62,7 @@ async function upsertPairedDevice({
   request.input("device_id", sql.UniqueIdentifier, deviceId);
   request.input("user_aadobject_id", sql.NVarChar(256), userAadObjectId);
   request.input("tenant_id", sql.NVarChar(64), tenantId);
-  request.input("team_id", sql.NVarChar(256), teamId);
+  // team_id was dropped from desktop_agent_devices (tenant model); teamId is ignored.
   request.input("machine_name", sql.NVarChar(128), deviceMetadata.machineName);
   request.input("os_version", sql.NVarChar(64), deviceMetadata.osVersion);
   request.input("agent_version", sql.NVarChar(32), deviceMetadata.agentVersion);
@@ -91,7 +90,6 @@ async function upsertPairedDevice({
         device_id = @device_id,
         user_aadobject_id = @user_aadobject_id,
         tenant_id = @tenant_id,
-        team_id = @team_id,
         machine_name = @machine_name,
         os_version = @os_version,
         agent_version = @agent_version,
@@ -110,7 +108,6 @@ async function upsertPairedDevice({
         device_id,
         user_aadobject_id,
         tenant_id,
-        team_id,
         machine_name,
         os_version,
         agent_version,
@@ -123,7 +120,6 @@ async function upsertPairedDevice({
         @device_id,
         @user_aadobject_id,
         @tenant_id,
-        @team_id,
         @machine_name,
         @os_version,
         @agent_version,
@@ -177,7 +173,6 @@ async function getActiveDeviceById(deviceId) {
         device_id,
         user_aadobject_id,
         tenant_id,
-        team_id,
         machine_name,
         os_version,
         agent_version,

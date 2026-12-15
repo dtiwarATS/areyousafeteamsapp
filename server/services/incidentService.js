@@ -448,77 +448,58 @@ const getAdmins = async (aadObjuserId, TeamID) => {
   try {
     const adminData = [];
 
-    let userSql;
-    if (TeamID != "null") {
-      userSql = `select * from vw_LegacyInstallation where team_id='${TeamID}'`;
-    } else {
-      userSql = `select user_obj_id, super_users, team_id, team_name from vw_LegacyInstallation where team_id in
-      (select team_id from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}') and uninstallation_date is null order by team_name`;
+    // Tenant model: admins (installer + super users) are tenant-wide. The tenant comes from the
+    // team when one is given, else from the user, so users in no team still reach their admins.
+    const esc = (v) => String(v ?? "").replace(/'/g, "''");
+    const aad = esc(aadObjuserId);
+    const team = TeamID && TeamID != "null" && TeamID != "NULL" ? esc(TeamID) : "";
+    const tenantSql = `DECLARE @tid nvarchar(64);
+        ${team ? `SELECT @tid = TenantId FROM dbo.Team WHERE TeamId = N'${team}';` : ""}
+        IF @tid IS NULL SELECT TOP 1 @tid = TenantId FROM dbo.TenantUser WHERE AadObjectId = N'${aad}' ORDER BY IsActive DESC, TenantUserId;`;
+    const settingsRowSql = `SELECT TOP 1 * FROM dbo.vw_LegacyInstallation x
+        WHERE x.user_tenant_id = @tid AND ISNULL(x.TenantStatus, '') <> 'Uninstalled'
+        ORDER BY CASE WHEN x.team_id = N'${team}' THEN 0 ELSE 1 END,
+                 CASE WHEN x.uninstallation_date IS NULL THEN 0 ELSE 1 END, x.team_name`;
+
+    const settingsRows = await db.getDataFromDB(
+      `${tenantSql} SELECT s.user_obj_id, s.super_users FROM (${settingsRowSql}) s;`,
+      aadObjuserId,
+    );
+    const usr = settingsRows?.[0] || null;
+    const superUsersArr = [];
+    if (usr && usr.user_obj_id != null) {
+      superUsersArr.push(usr.user_obj_id);
+      if (usr.super_users != null && usr.super_users.trim() != "") {
+        usr.super_users.split(",").forEach((s) => {
+          if (s && s.trim() && !superUsersArr.includes(s.trim())) superUsersArr.push(s.trim());
+        });
+      }
     }
-
-    const userResult = await db.getDataFromDB(userSql, aadObjuserId);
-    const teamsIds = [];
-    if (userResult != null && userResult.length > 0) {
-      userResult.map((usr) => {
-        const superUsersArr = [];
-        const userTeamId = usr.team_id;
-        if (usr.user_obj_id != null) {
-          if (!superUsersArr.includes(usr.user_obj_id)) {
-            superUsersArr.push(usr.user_obj_id);
-          }
-
-          if (usr.super_users != null && usr.super_users.trim() != "") {
-            let superUsers = usr.super_users.split(",");
-            if (superUsers.length > 0) {
-              superUsers.map((superUsr) => {
-                superUsersArr.push(superUsr);
-              });
-            }
-          }
-
-          if (
-            (aadObjuserId !== usr.user_obj_id ||
-              (usr.super_users != null && usr.super_users.trim() != "")) &&
-            !teamsIds.includes(userTeamId)
-          ) {
-            teamsIds.push({ userTeamId, superUsersArr });
-          }
-        }
-      });
-    }
+    const hasAdmins =
+      !!usr &&
+      usr.user_obj_id != null &&
+      (aadObjuserId !== usr.user_obj_id || (usr.super_users != null && usr.super_users.trim() != ""));
 
     let allTeamsAdminsData = [];
 
-    if (teamsIds && teamsIds.length > 0) {
-      await Promise.all(
-        teamsIds.map(async (teamObj) => {
-          try {
-            const teamId = teamObj.userTeamId;
-            const superUsersArr = teamObj.superUsersArr;
-
-            let selectQuery = "";
-            if (superUsersArr.length > 0) {
-              selectQuery = `SELECT distinct A.user_id,A.user_aadobject_id,A.LANGUAGE_ID,B.SOS_NOTIFICATION,B.INTEGRATION_CONFIGURE,B.SHOW_SOS_BUTTON as ALLOW_USERS_TO_SEND_SOS_REQUEST,B.created_date,B.FOLLOW_UP_INCIDENT_NOTIFICATION,B.SEND_INCIDENT_MESSAGES_VIA,B.PHONE_FIELD, B.serviceUrl, B.user_tenant_id, A.user_name, B.team_id, B.team_name,B.IS_APP_PERMISSION_GRANTED,B.SEND_EMAIL
-                            FROM vw_LegacyTeamsUser A 
-                            LEFT JOIN vw_LegacyInstallation B ON A.TEAM_ID = B.TEAM_ID
-                            WHERE A.team_id in ('${teamId}') AND A.USER_AADOBJECT_ID <> '${aadObjuserId}' AND A.USER_AADOBJECT_ID IN ('${superUsersArr.join(
-                              "','",
-                            )}') and b.serviceUrl is not null and b.user_tenant_id is not null and b.uninstallation_date is null;`;
-            } else {
-              selectQuery = `select user_id, serviceUrl, user_tenant_id, user_name from vw_LegacyInstallation where team_id in
-              (select team_id from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}') and uninstallation_date is null;`;
-            }
-
-            const result = await db.getDataFromDB(selectQuery, aadObjuserId);
-            //console.log(result);
-            if (result && result.length > 0) {
-              allTeamsAdminsData = allTeamsAdminsData.concat(result);
-            }
-          } catch (err) {
-            console.log(err);
-          }
-        }),
-      );
+    if (hasAdmins) {
+      try {
+        const ids = superUsersArr.map((s) => `N'${esc(s)}'`).join(",");
+        const selectQuery = `${tenantSql}
+          SELECT A.user_id, A.user_aadobject_id, A.LANGUAGE_ID, B.SOS_NOTIFICATION, B.INTEGRATION_CONFIGURE,
+            B.SHOW_SOS_BUTTON AS ALLOW_USERS_TO_SEND_SOS_REQUEST, B.created_date, B.FOLLOW_UP_INCIDENT_NOTIFICATION,
+            B.SEND_INCIDENT_MESSAGES_VIA, B.PHONE_FIELD, B.serviceUrl, B.user_tenant_id, A.user_name, B.team_id,
+            B.team_name, B.IS_APP_PERMISSION_GRANTED, B.SEND_EMAIL
+          FROM (SELECT u.*, ROW_NUMBER() OVER (PARTITION BY u.user_aadobject_id ORDER BY u.team_id) rn
+                FROM dbo.vw_LegacyTeamsUser u
+                WHERE u.tenantid = @tid AND u.user_aadobject_id <> N'${aad}' AND u.user_aadobject_id IN (${ids})) A
+          CROSS APPLY (${settingsRowSql}) B
+          WHERE A.rn = 1 AND B.serviceUrl IS NOT NULL AND B.user_tenant_id IS NOT NULL;`;
+        const result = await db.getDataFromDB(selectQuery, aadObjuserId);
+        if (result && result.length > 0) allTeamsAdminsData = result;
+      } catch (err) {
+        console.log(err);
+      }
       const usersQuery = ` select * from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}'; `;
       const userResult = await db.getDataFromDB(usersQuery, aadObjuserId);
 

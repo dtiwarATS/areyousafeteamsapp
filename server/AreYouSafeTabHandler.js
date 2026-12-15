@@ -800,12 +800,11 @@ const handlerForSafetyBotTab = (app) => {
 
         if (
           !normalizedDeviceId ||
-          !normalizedUserAadObjectId ||
-          !normalizedTeamId
+          !normalizedUserAadObjectId
         ) {
           return res.status(400).json({
             success: false,
-            message: "deviceId, userAadObjectId, and teamId are required",
+            message: "deviceId and userAadObjectId are required",
           });
         }
 
@@ -865,18 +864,19 @@ const handlerForSafetyBotTab = (app) => {
             sql.NVarChar(256),
             normalizedUserAadObjectId,
           )
-          .input("team_id", sql.NVarChar(256), normalizedTeamId).query(`
+          .input("inc_id", sql.Int, parsedIncId).query(`
+            -- tenant model: recipients are tenant-wide, so match the incident's tenant, not its team
             SELECT TOP 1 user_id, user_name
             FROM dbo.vw_LegacyTeamsUser
             WHERE user_aadobject_id = @user_aadobject_id
-              AND team_id = @team_id
+              AND tenantid = (SELECT TenantId FROM dbo.Incident WHERE IncidentId = @inc_id)
           `);
 
         const userRow = userResult?.recordset?.[0];
         if (!userRow?.user_id) {
           return res.status(404).json({
             success: false,
-            message: "User not found for team",
+            message: "User not found for this incident",
           });
         }
 
@@ -1016,12 +1016,11 @@ const handlerForSafetyBotTab = (app) => {
 
         if (
           !normalizedDeviceId ||
-          !normalizedUserAadObjectId ||
-          !normalizedTeamId
+          !normalizedUserAadObjectId
         ) {
           return res.status(400).json({
             success: false,
-            message: "deviceId, userAadObjectId, and teamId are required",
+            message: "deviceId and userAadObjectId are required",
           });
         }
 
@@ -1078,18 +1077,19 @@ const handlerForSafetyBotTab = (app) => {
             sql.NVarChar(256),
             normalizedUserAadObjectId,
           )
-          .input("team_id", sql.NVarChar(256), normalizedTeamId).query(`
+          .input("inc_id", sql.Int, parsedIncId).query(`
+            -- tenant model: recipients are tenant-wide, so match the incident's tenant, not its team
             SELECT TOP 1 user_id, user_name
             FROM dbo.vw_LegacyTeamsUser
             WHERE user_aadobject_id = @user_aadobject_id
-              AND team_id = @team_id
+              AND tenantid = (SELECT TenantId FROM dbo.Incident WHERE IncidentId = @inc_id)
           `);
 
         const userRow = userResult?.recordset?.[0];
         if (!userRow?.user_id) {
           return res.status(404).json({
             success: false,
-            message: "User not found for team",
+            message: "User not found for this incident",
           });
         }
 
@@ -6143,7 +6143,7 @@ const handlerForSafetyBotTab = (app) => {
               travelUpdate,
               contactInfo,
               situation
-            FROM MSTeamsIncidents WITH (NOLOCK)
+            FROM dbo.vw_LegacyIncident
             WHERE id IN (${placeholders})
           `),
           logReq.query(`
@@ -6208,11 +6208,15 @@ FROM [dbo].[MessageActivityLog] ACL
 LEFT JOIN [dbo].[vw_LegacyAssistance] AST
     ON AST.id = ACL.IncidentId
  
-LEFT JOIN dbo.vw_LegacyTeamsUser TU
-    ON TU.user_aadobject_id = ACL.UserId
+OUTER APPLY (
+    SELECT TOP 1 x.user_name FROM dbo.vw_LegacyTeamsUser x
+    WHERE x.user_aadobject_id = ACL.UserId AND x.user_name IS NOT NULL AND x.user_name <> ''
+) TU
 
-LEFT JOIN [dbo].[MSTeamsTeamsUsers] CTU
-    ON CTU.user_aadobject_id = AST.closed_by_user
+OUTER APPLY (
+    SELECT TOP 1 x.user_name FROM dbo.vw_LegacyTeamsUser x
+    WHERE x.user_aadobject_id = AST.closed_by_user AND x.user_name IS NOT NULL AND x.user_name <> ''
+) CTU
  
 WHERE
     TRY_CAST(@IncidentIdParam AS INT) IS NOT NULL
@@ -6245,10 +6249,10 @@ SELECT TOP 1
     AST.comments,
     AST.comment_date,
     AST.status
-FROM [dbo].[MSTeamsAssistance] AST
+FROM [dbo].[vw_LegacyAssistance] AST
 OUTER APPLY (
     SELECT TOP 1 u.user_name
-    FROM [dbo].[MSTeamsTeamsUsers] u
+    FROM [dbo].[vw_LegacyTeamsUser] u
     WHERE u.user_aadobject_id = AST.closed_by_user
       AND u.user_name IS NOT NULL
       AND u.user_name <> ''
