@@ -1521,7 +1521,10 @@ const handlerForSafetyBotTab = (app) => {
     const hit = dashboardLookupCache.get(key);
     if (hit && hit.expires > now) return hit.promise;
     const promise = Promise.resolve().then(load);
-    dashboardLookupCache.set(key, { promise, expires: now + DASHBOARD_LOOKUP_TTL_MS });
+    dashboardLookupCache.set(key, {
+      promise,
+      expires: now + DASHBOARD_LOOKUP_TTL_MS,
+    });
     promise.catch(() => dashboardLookupCache.delete(key));
     if (dashboardLookupCache.size > 5000) {
       for (const [k, v] of dashboardLookupCache) {
@@ -1538,13 +1541,15 @@ const handlerForSafetyBotTab = (app) => {
         ? req.query.teamId
         : null;
     const sendError = () => {
-      if (!res.headersSent) res.status(500).send({ error: "Error: Please try again" });
+      if (!res.headersSent)
+        res.status(500).send({ error: "Error: Please try again" });
     };
     try {
       let isAdmin = false;
       const tabObj = new tab.AreYouSafeTab(userObjId);
-      const teamInfo = await cachedDashboardLookup(`teamInfo|${userObjId}`, () =>
-        incidentService.getUserTeamInfo(userObjId),
+      const teamInfo = await cachedDashboardLookup(
+        `teamInfo|${userObjId}`,
+        () => incidentService.getUserTeamInfo(userObjId),
       );
       cachedDashboardLookup(`admin|${userObjId}|${teamId}`, () =>
         dbOperation.verifyAdminUserForDashboardTab(req.query.userId, teamId),
@@ -2930,7 +2935,9 @@ const handlerForSafetyBotTab = (app) => {
       let closedByUser = closedByUserData[0];
       // An Alarms & Sensors SOS has no person to tell it was closed.
       if (
-        require("./utils/systemSos").isSystemRequester(requestedUser?.user_id) ||
+        require("./utils/systemSos").isSystemRequester(
+          requestedUser?.user_id,
+        ) ||
         require("./utils/systemSos").isSystemRequester(userAadObjId)
       ) {
         return;
@@ -6086,6 +6093,92 @@ const handlerForSafetyBotTab = (app) => {
     }
   });
 
+  app.post("/areyousafetabhandler/getDetailReportData", async (req, res) => {
+    try {
+      const rawIds = Array.isArray(req.body?.incIds) ? req.body.incIds : [];
+      const userAadObjId = req.body?.userAadObjId || "";
+      const incIds = Array.from(
+        new Set(
+          rawIds
+            .map((id) => parseInt(id, 10))
+            .filter((id) => Number.isInteger(id) && id > 0),
+        ),
+      );
+
+      if (!userAadObjId) {
+        return res.status(400).json({ error: "Missing required parameters" });
+      }
+      if (incIds.length === 0) {
+        return res.json({ incidentMetaById: {}, activityLogsById: {} });
+      }
+
+      const pool = await poolPromise;
+      const incidentMetaById = {};
+      const activityLogsById = {};
+      for (const id of incIds) {
+        activityLogsById[String(id)] = [];
+      }
+
+      // Chunk in batches of 500 to stay well under SQL Server's 2100-parameter limit.
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < incIds.length; i += CHUNK_SIZE) {
+        const chunk = incIds.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map((_, idx) => `@id${idx}`).join(", ");
+
+        const metaReq = pool.request();
+        const logReq = pool.request();
+        chunk.forEach((id, idx) => {
+          metaReq.input(`id${idx}`, sql.Int, id);
+          logReq.input(`id${idx}`, sql.Int, id);
+        });
+
+        const [metaRes, logRes] = await Promise.all([
+          metaReq.query(`
+            SELECT
+              id,
+              inc_name AS incTitle,
+              CREATED_BY_NAME AS incCreatedByName,
+              GUIDANCE AS guidance,
+              additionalInfo,
+              travelUpdate,
+              contactInfo,
+              situation
+            FROM MSTeamsIncidents WITH (NOLOCK)
+            WHERE id IN (${placeholders})
+          `),
+          logReq.query(`
+            SELECT *
+            FROM vw_MessageActivityLogWithUser
+            WHERE IncidentId IN (${placeholders})
+            ORDER BY IncidentId, MessageSendDateTime DESC
+          `),
+        ]);
+
+        for (const row of metaRes?.recordset || []) {
+          incidentMetaById[String(row.id)] = row;
+        }
+        for (const row of logRes?.recordset || []) {
+          const key = String(row.IncidentId ?? row.incidentId ?? "");
+          if (!key) continue;
+          if (!activityLogsById[key]) activityLogsById[key] = [];
+          activityLogsById[key].push(row);
+        }
+      }
+
+      res.json({ incidentMetaById, activityLogsById });
+    } catch (error) {
+      console.error("Error fetching detail report data:", error);
+      processSafetyBotError(
+        error,
+        "",
+        "",
+        req.body?.userAadObjId || "",
+        "Error in /areyousafetabhandler/getDetailReportData",
+      );
+      res.status(500).json({ error: "Failed to fetch detail report data" });
+    }
+  });
+
   app.get("/areyousafetabhandler/getHistory", async (req, res) => {
     try {
       const { incidentId } = req.query;
@@ -6102,6 +6195,7 @@ SELECT
     AST.requested_date,
     AST.closed_at,
     AST.closed_by_user,
+    CTU.user_name AS closed_by_user_name,
     AST.FIRST_RESPONDER_RESPONDED_AT,
     AST.FIRST_RESPONDER,
     AST.comments,
@@ -6116,6 +6210,9 @@ LEFT JOIN [dbo].[vw_LegacyAssistance] AST
  
 LEFT JOIN dbo.vw_LegacyTeamsUser TU
     ON TU.user_aadobject_id = ACL.UserId
+
+LEFT JOIN [dbo].[MSTeamsTeamsUsers] CTU
+    ON CTU.user_aadobject_id = AST.closed_by_user
  
 WHERE
     TRY_CAST(@IncidentIdParam AS INT) IS NOT NULL
@@ -6129,7 +6226,44 @@ ORDER BY ACL.EventDateTime DESC;
         .input("incidentId", sql.Int, parsedIncidentId)
         .query(query);
 
-      res.json(result.recordset || []);
+      const rows = result.recordset || [];
+      if (rows.length > 0) {
+        return res.json(rows);
+      }
+
+      // Fall back to the SOS row itself when no MessageActivityLog rows exist so the dialog
+      // receives open/closed metadata immediately instead of falling back to getSOSLog.
+      const sosQuery = `
+SELECT TOP 1
+    AST.id,
+    AST.requested_date,
+    AST.closed_at,
+    AST.closed_by_user,
+    CTU.user_name AS closed_by_user_name,
+    AST.FIRST_RESPONDER_RESPONDED_AT,
+    AST.FIRST_RESPONDER,
+    AST.comments,
+    AST.comment_date,
+    AST.status
+FROM [dbo].[MSTeamsAssistance] AST
+OUTER APPLY (
+    SELECT TOP 1 u.user_name
+    FROM [dbo].[MSTeamsTeamsUsers] u
+    WHERE u.user_aadobject_id = AST.closed_by_user
+      AND u.user_name IS NOT NULL
+      AND u.user_name <> ''
+) CTU
+WHERE AST.id = @incidentId;
+`;
+      const sosResult = await pool
+        .request()
+        .input("incidentId", sql.Int, parsedIncidentId)
+        .query(sosQuery);
+
+      res.json({
+        Logs: [],
+        SosRecord: sosResult.recordset?.[0] || null,
+      });
     } catch (error) {
       console.error("Error fetching History:", error);
       processSafetyBotError(
@@ -6146,17 +6280,20 @@ ORDER BY ACL.EventDateTime DESC;
   app.get("/areyousafetabhandler/getSOSLog", async (req, res) => {
     const userAadObjId = req.query.userAadObjId;
     const teamId = req.query.teamId;
+    const incidentId = req.query.incidentId;
 
     console.log(
       "getSOSLog called with teamId:",
       teamId,
       "userAadObjId:",
       userAadObjId,
+      "incidentId:",
+      incidentId,
     );
 
     try {
       incidentService
-        .getAllUserAssistanceData(userAadObjId, teamId)
+        .getAllUserAssistanceData(userAadObjId, teamId, incidentId)
         .then((sosData) => {
           console.log("SOSLog data retrieved successfully");
           res.send(sosData);
@@ -8100,12 +8237,8 @@ WHERE ID.user_obj_id = @userAadObjId;
       const pool = await poolPromise;
       const sql = require("mssql");
 
-      let query = "";
-
-      // ✅ CASE 2: USER_AAD_OBJ_ID
-
-      query = `
-       SELECT DISTINCT
+      const query = `
+          SELECT DISTINCT
     A.AUDIT_TRAIL_ID,
     A.UPDATED_IN,
     A.ENTITY_ID,
@@ -8125,15 +8258,10 @@ WHERE
     AND A.UPDATED_IN = 'dbo.vw_LegacyInstallation' and A.UPDATED_BY IS NOT NULL
 ORDER BY 
     A.UPDATED_DATETIME DESC;
-
-
       `;
 
       const request = pool.request();
-
-      if (teamId) {
-        request.input("teamId", sql.NVarChar, teamId);
-      }
+      request.input("teamId", sql.NVarChar, String(teamId));
 
       const result = await request.query(query);
 
@@ -8147,9 +8275,9 @@ ORDER BY
         teamId,
         "",
         userAadObjId,
-        "error in /areyousafetabhandler/getSubscription",
+        "error in /areyousafetabhandler/GetAuditTrail",
       );
-      res.status(500).json({ error: "Error fetching subscription data" });
+      res.status(500).json({ error: "Error fetching audit trail data" });
     }
   });
 

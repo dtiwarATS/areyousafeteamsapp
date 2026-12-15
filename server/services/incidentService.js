@@ -606,8 +606,13 @@ const getAssistanceData = async (aadObjuserId) => {
   }
 };
 
-const getAllUserAssistanceData = async (userid, teamid) => {
+const getAllUserAssistanceData = async (userid, teamid, incidentId = null) => {
   try {
+    const parsedIncidentId =
+      incidentId != null && incidentId !== "" ? parseInt(incidentId, 10) : NaN;
+    const incidentFilterA = Number.isFinite(parsedIncidentId)
+      ? ` AND a.id = ${parsedIncidentId}`
+      : "";
     let selectQuery = "";
     if (teamid && teamid != null && teamid != "null" && teamid != "NULL") {
       selectQuery = `
@@ -694,6 +699,7 @@ WHERE (
         -- SOS is tenant-wide: any team of the tenant shows it
         a.TenantId = (SELECT TenantId FROM dbo.Team WHERE TeamId = '${teamid}')
       )
+  ${incidentFilterA}
   AND LTRIM(RTRIM(ISNULL(COALESCE(u.user_name, sg.alarm_name), ''))) <> ''
 ORDER BY Real_requested_date DESC, u.user_name;
 
@@ -710,6 +716,7 @@ ORDER BY Real_requested_date DESC, u.user_name;
             ELSE TRY_CONVERT(datetime2, a.requested_date)
         END AS sort_dt
     FROM dbo.vw_LegacyAssistance a
+    WHERE 1=1 ${incidentFilterA}
 ),
 B AS (
     SELECT
@@ -2932,90 +2939,65 @@ const getAdminsOrEmergencyContacts = async (aadObjuserId, TeamID) => {
   try {
     const resultData = [];
 
-    let userSql;
-    if (TeamID != "null") {
-      userSql = `select * from vw_LegacyInstallation where team_id='${TeamID}'; 
-      select * from vw_LegacySOSResponder where team_id='${TeamID}';
-      select team_id, country, city, department,DYNAMIC_LOCATION as dynamicLocation from vw_LegacyTeamsUser where team_id = '${TeamID}' and user_aadobject_id = '${aadObjuserId}';`;
-    } else {
-      userSql = `select user_obj_id, super_users, EMERGENCY_CONTACTS, team_id, team_name from vw_LegacyInstallation where team_id in
-      (select team_id from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}') and uninstallation_date is null order by team_name;
-      select * from vw_LegacySOSResponder where team_id in (select team_id from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}');
-      select team_id, country, city, department,DYNAMIC_LOCATION as dynamicLocation from vw_LegacyTeamsUser where team_id in (select team_id from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}') and user_aadobject_id = '${aadObjuserId}';`;
-    }
+    // Tenant model: SOS settings and responder rules are tenant-wide. The tenant comes from the
+    // team when one is given, else from the user; contacts are any active user of that tenant.
+    const esc = (v) => String(v ?? "").replace(/'/g, "''");
+    const aad = esc(aadObjuserId);
+    const team = TeamID && TeamID != "null" && TeamID != "NULL" ? esc(TeamID) : "";
+    const tenantSql = `DECLARE @tid nvarchar(64);
+        ${team ? `SELECT @tid = TenantId FROM dbo.Team WHERE TeamId = N'${team}';` : ""}
+        IF @tid IS NULL SELECT TOP 1 @tid = TenantId FROM dbo.TenantUser WHERE AadObjectId = N'${aad}' ORDER BY IsActive DESC, TenantUserId;`;
+    // the tenant's settings row: prefer the given team, then an installed team, then any row
+    const settingsRowSql = `SELECT TOP 1 * FROM dbo.vw_LegacyInstallation x
+        WHERE x.user_tenant_id = @tid AND ISNULL(x.TenantStatus, '') <> 'Uninstalled'
+        ORDER BY CASE WHEN x.team_id = N'${team}' THEN 0 ELSE 1 END,
+                 CASE WHEN x.uninstallation_date IS NULL THEN 0 ELSE 1 END, x.team_name`;
+    const userSql = `${tenantSql}
+      SELECT TOP 1 s.user_obj_id, s.super_users, s.EMERGENCY_CONTACTS, s.team_id, s.team_name FROM (${settingsRowSql}) s;
+      SELECT r.SosResponderRuleId AS ID, r.Country AS COUNTRY, r.State AS STATE, r.City AS CITY, r.Department AS DEPARTMENT,
+        ISNULL((SELECT '[' + STRING_AGG(CAST('"' + STRING_ESCAPE(u.AadObjectId, 'json') + '"' AS nvarchar(max)), ',') + ']'
+                FROM dbo.SosResponderRuleUser ru JOIN dbo.TenantUser u ON u.TenantUserId = ru.TenantUserId
+                WHERE ru.SosResponderRuleId = r.SosResponderRuleId), '[]') AS RESPONDER
+        FROM dbo.SosResponderRule r WHERE r.TenantId = @tid;
+      SELECT TOP 1 country, city, department, DYNAMIC_LOCATION AS dynamicLocation
+        FROM dbo.vw_LegacyTeamsUser WHERE tenantid = @tid AND user_aadobject_id = N'${aad}';`;
 
     const dataResult = await db.getDataFromDB(userSql, aadObjuserId, false);
-    const userResult = dataResult ? dataResult[0] : null;
-    const responderDetails = dataResult ? dataResult[1] : null;
-    const userDetails = dataResult ? dataResult[2] : null;
-    const teamsIds = [];
-    let userdynamicLocation;
-    if (userResult != null && userResult.length > 0) {
-      userResult.map((usr) => {
-        let contactsArr = [];
-        let usercity;
-        let usercountry;
-        const userTeamId = usr.team_id;
-        let userDetail = null,
-          respDetailsForCurTeam = null;
-        if (userDetails && userDetails.length > 0) {
-          userDetail = userDetails.find((u) => u.team_id === userTeamId);
-        }
-        if (responderDetails && responderDetails.length > 0) {
-          respDetailsForCurTeam = responderDetails.filter(
-            (r) => r.TEAM_ID === userTeamId,
-          );
-        }
-        if (userDetail && userDetail.dynamicLocation) {
-          userdynamicLocation = userDetail.dynamicLocation.split(", ");
-          usercity = userdynamicLocation[0].trim();
-          usercountry = userdynamicLocation[1].trim();
-        } else {
-          // usercity = userDetail?.city ?? userDetail?.city?.trim();
-          // usercountry = userDetail?.country ?? userDetail?.country?.trim();
-          usercity = userDetail?.city?.trim() || null;
+    const settingsRow = dataResult?.[0]?.[0] || null;
+    const responderDetails = dataResult?.[1] || [];
+    const userDetail = dataResult?.[2]?.[0] || null;
 
-          usercountry = userDetail?.country?.trim() || null;
-        }
-        contactsArr = pickSosContactIds(usr, respDetailsForCurTeam, usercity, usercountry);
-
-        if (
-          contactsArr.length > 0 &&
-          !teamsIds.some((t) => t.userTeamId === userTeamId)
-        ) {
-          teamsIds.push({ userTeamId, contactsArr });
-        }
-      });
+    let contactsArr = [];
+    if (settingsRow) {
+      let usercity = userDetail?.city?.trim() || null;
+      let usercountry = userDetail?.country?.trim() || null;
+      if (userDetail && userDetail.dynamicLocation) {
+        const loc = userDetail.dynamicLocation.split(", ");
+        usercity = (loc[0] || "").trim();
+        usercountry = (loc[1] || "").trim();
+      }
+      contactsArr = pickSosContactIds(settingsRow, responderDetails, usercity, usercountry);
     }
 
-    let allTeamsContactsData = [];
-
-    if (teamsIds && teamsIds.length > 0) {
-      await Promise.all(
-        teamsIds.map(async (teamObj) => {
-          try {
-            const teamId = teamObj.userTeamId;
-            const contactsArr = teamObj.contactsArr;
-
-            let selectQuery = "";
-            if (contactsArr.length > 0) {
-              selectQuery = `SELECT distinct A.user_id,A.email,A.user_aadobject_id,A.conversationId,A.LANGUAGE_ID, B.serviceUrl,B.SOS_NOTIFICATION,B.INTEGRATION_CONFIGURE,B.SHOW_SOS_BUTTON as ALLOW_USERS_TO_SEND_SOS_REQUEST,B.created_date,B.FOLLOW_UP_INCIDENT_NOTIFICATION,B.SEND_INCIDENT_MESSAGES_VIA,B.PHONE_FIELD, B.user_tenant_id, A.user_name, B.team_id, B.team_name,B.IS_APP_PERMISSION_GRANTED,B.SEND_EMAIL
-                            FROM vw_LegacyTeamsUser A 
-                            LEFT JOIN vw_LegacyInstallation B ON A.TEAM_ID = B.TEAM_ID
-                            WHERE A.team_id in ('${teamId}') AND A.USER_AADOBJECT_ID <> '${aadObjuserId}' AND A.USER_AADOBJECT_ID IN('${contactsArr.join(
-                              "','",
-                            )} ') and b.serviceUrl is not null and b.user_tenant_id is not null and b.uninstallation_date is null;`;
-
-              const result = await db.getDataFromDB(selectQuery, aadObjuserId);
-              if (result && result.length > 0) {
-                allTeamsContactsData = allTeamsContactsData.concat(result);
-              }
-            }
-          } catch (err) {
-            console.log(err);
-          }
-        }),
-      );
+    if (contactsArr.length > 0) {
+      const ids = contactsArr.map((c) => `N'${esc(String(c).trim())}'`).join(",");
+      const selectQuery = `${tenantSql}
+        SELECT A.user_id, A.email, A.user_aadobject_id, A.conversationId, A.LANGUAGE_ID, B.serviceUrl, B.SOS_NOTIFICATION,
+          B.INTEGRATION_CONFIGURE, B.SHOW_SOS_BUTTON AS ALLOW_USERS_TO_SEND_SOS_REQUEST, B.created_date,
+          B.FOLLOW_UP_INCIDENT_NOTIFICATION, B.SEND_INCIDENT_MESSAGES_VIA, B.PHONE_FIELD, B.user_tenant_id, A.user_name,
+          B.team_id, B.team_name, B.IS_APP_PERMISSION_GRANTED, B.SEND_EMAIL
+        FROM (SELECT u.*, ROW_NUMBER() OVER (PARTITION BY u.user_aadobject_id ORDER BY u.team_id) rn
+              FROM dbo.vw_LegacyTeamsUser u
+              WHERE u.tenantid = @tid AND u.user_aadobject_id <> N'${aad}' AND u.user_aadobject_id IN (${ids})) A
+        CROSS APPLY (${settingsRowSql}) B
+        WHERE A.rn = 1 AND B.serviceUrl IS NOT NULL AND B.user_tenant_id IS NOT NULL;`;
+      let allTeamsContactsData = [];
+      try {
+        const result = await db.getDataFromDB(selectQuery, aadObjuserId);
+        if (result && result.length > 0) allTeamsContactsData = result;
+      } catch (err) {
+        console.log(err);
+      }
       const usersQuery = ` select * from vw_LegacyTeamsUser where user_aadobject_id = '${aadObjuserId}'; `;
       const userResult = await db.getDataFromDB(usersQuery, aadObjuserId);
 
@@ -3073,31 +3055,31 @@ const saveSOSResponder = async (teamId, rowsToSave) => {
     rows.map((row) => {
       if (row.department) {
         sql += `
-        IF NOT EXISTS (SELECT * FROM vw_LegacySOSResponder WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = '${row.department?.replace(
+        IF NOT EXISTS (SELECT * FROM vw_LegacySOSResponder WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = N'${row.department?.replace(
           /'/g,
           "''",
         )}')
         BEGIN
-        Insert into vw_LegacySOSResponder (TEAM_ID, DEPARTMENT, RESPONDER) VALUES ('${teamId}', '${row.department?.replace(
+        Insert into vw_LegacySOSResponder (TEAM_ID, DEPARTMENT, RESPONDER) VALUES ('${teamId}', N'${row.department?.replace(
           /'/g,
           "''",
-        )}', '${JSON.stringify(row.users).replace(/'/g, "''")}');
+        )}', N'${JSON.stringify(row.users).replace(/'/g, "''")}');
         END
         ELSE
         BEGIN
-        Update vw_LegacySOSResponder SET RESPONDER = '${JSON.stringify(
+        Update vw_LegacySOSResponder SET RESPONDER = N'${JSON.stringify(
           row.users,
         ).replace(
           /'/g,
           "''",
-        )}' WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = '${row.department?.replace(
+        )}' WHERE TEAM_ID = '${teamId}' AND DEPARTMENT = N'${row.department?.replace(
           /'/g,
           "''",
         )}';
         END;`;
       } else if (row.city) {
         sql += `
-        IF NOT EXISTS (SELECT * FROM vw_LegacySOSResponder WHERE TEAM_ID = '${teamId}' AND CITY = '${row.city?.replace(
+        IF NOT EXISTS (SELECT * FROM vw_LegacySOSResponder WHERE TEAM_ID = '${teamId}' AND CITY = N'${row.city?.replace(
           /'/g,
           "''",
         )}')
@@ -3105,43 +3087,43 @@ const saveSOSResponder = async (teamId, rowsToSave) => {
         Insert into vw_LegacySOSResponder (TEAM_ID, ${
           row.country ? "COUNTRY," : ""
         } CITY, RESPONDER) VALUES ('${teamId}', ${
-          row.country ? "'" + row.country.replace(/'/g, "''") + "', " : ""
-        } '${row.city.replace(/'/g, "''")}', '${JSON.stringify(
+          row.country ? "N'" + row.country.replace(/'/g, "''") + "', " : ""
+        } N'${row.city.replace(/'/g, "''")}', N'${JSON.stringify(
           row.users,
         ).replace(/'/g, "''")}');
         END
         ELSE
         BEGIN
-        Update vw_LegacySOSResponder SET RESPONDER = '${JSON.stringify(
+        Update vw_LegacySOSResponder SET RESPONDER = N'${JSON.stringify(
           row.users,
         ).replace(
           /'/g,
           "''",
-        )}' WHERE TEAM_ID = '${teamId}' AND CITY = '${row.city?.replace(
+        )}' WHERE TEAM_ID = '${teamId}' AND CITY = N'${row.city?.replace(
           /'/g,
           "''",
         )}';
         END;`;
       } else if (row.country) {
         sql += `
-        IF NOT EXISTS (SELECT * FROM vw_LegacySOSResponder WHERE TEAM_ID = '${teamId}' AND COUNTRY = '${row.country?.replace(
+        IF NOT EXISTS (SELECT * FROM vw_LegacySOSResponder WHERE TEAM_ID = '${teamId}' AND COUNTRY = N'${row.country?.replace(
           /'/g,
           "''",
         )}')
         BEGIN
-        Insert into vw_LegacySOSResponder (TEAM_ID, COUNTRY, RESPONDER) VALUES ('${teamId}', '${row.country.replace(
+        Insert into vw_LegacySOSResponder (TEAM_ID, COUNTRY, RESPONDER) VALUES ('${teamId}', N'${row.country.replace(
           /'/g,
           "''",
-        )}', '${JSON.stringify(row.users).replace(/'/g, "''")}');
+        )}', N'${JSON.stringify(row.users).replace(/'/g, "''")}');
         END
         ELSE
         BEGIN
-        Update vw_LegacySOSResponder SET RESPONDER = '${JSON.stringify(
+        Update vw_LegacySOSResponder SET RESPONDER = N'${JSON.stringify(
           row.users,
         ).replace(
           /'/g,
           "''",
-        )}' WHERE TEAM_ID = '${teamId}' AND COUNTRY = '${row.country?.replace(
+        )}' WHERE TEAM_ID = '${teamId}' AND COUNTRY = N'${row.country?.replace(
           /'/g,
           "''",
         )}' AND CITY IS NULL;
@@ -3564,13 +3546,25 @@ const setLanguagePreference = async (
 const setDynamicLocation = async (userid, location, source) => {
   let result = null;
   try {
-    let qry = `update vw_LegacyTeamsUser set DYNAMIC_LOCATION = '${location}', LAST_UPDATED_BY = '${userid}' where user_aadobject_id='${userid}' `;
+    const locStr = location == null ? "" : String(location);
+    const inputs = {
+      location: { type: sql.NVarChar(500), value: locStr },
+      userid: { type: sql.NVarChar(256), value: String(userid || "") },
+    };
+    let qry = `update vw_LegacyTeamsUser set DYNAMIC_LOCATION = @location, LAST_UPDATED_BY = @userid where user_aadobject_id=@userid; `;
     if (source === "manual") {
-      var locationArr = location.split(", ");
-      qry += `update vw_LegacyTeamsUser set city = '${locationArr[0]}', country = '${locationArr[1]}', LAST_UPDATED_BY = '${userid}' where user_aadobject_id='${userid}'`;
+      const locationArr = locStr.split(", ");
+      inputs.city = {
+        type: sql.NVarChar(256),
+        value: locationArr[0] != null ? String(locationArr[0]) : "",
+      };
+      inputs.country = {
+        type: sql.NVarChar(256),
+        value: locationArr[1] != null ? String(locationArr[1]) : "",
+      };
+      qry += `update vw_LegacyTeamsUser set city = @city, country = @country, LAST_UPDATED_BY = @userid where user_aadobject_id=@userid;`;
     }
-    console.log({ qry });
-    await db.getDataFromDB(qry);
+    await db.executeWithRetry(qry, inputs, { label: "setDynamicLocation" });
     result = "success";
   } catch (err) {
     console.log(err);
